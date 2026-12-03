@@ -237,6 +237,7 @@ describe("herdr socket", () => {
     "server/herdr-marker.ts": "a liveness probe: connects and ends at once, sends no request",
     "server/account/recovery.ts": "ovis recover's own private recovery socket in this PC's state folder, not herdr's",
     "server/herdr-core/socket-transport.ts": "herdr-core's socket, not herdr's: a line that never starts a core, for a client that must not",
+    "server/prime.ts": "Prime Agent's daemon socket, not herdr's: one read-only `list` per connection, named by the kernel as the pane's TUI's peer",
   };
   const NET_CONNECT_ALLOWED: Record<string, string> = {
     "server/line-call.ts": "one request to a private tool broker's socket, never herdr's",
@@ -247,6 +248,7 @@ describe("herdr socket", () => {
     "server/runtime-move-lock.ts": "the herdr-core move's own lock socket, not herdr's: asks which Ovis server holds it",
     "server/omo-control.ts": "OmO's own terminal-control socket, the one the pane's OmO process listens on, not herdr's: one request per connection",
     "server/acp/client.ts": "an ACP keeper's own socket in this server's state folder (crates/acp-keeper), not herdr's: one connection the keeper streams its log on",
+    "server/agent-tools/mcp.ts": "the agent tool hub's own private socket, not herdr's: the one connection its events stream keeps open (FAP)",
   };
 
   it("opens herdr's socket only in server/herdr/client.ts", () => {
@@ -328,6 +330,28 @@ describe("runtime gates", () => {
   });
 });
 
+describe("conversations told by their text", () => {
+  // a pane's conversation chosen by matching what it shows (codexTranscriptPath's `inferred`) is a guess: these may
+  // be named where they are now, and fewer times, never more or anywhere else. Every mention counts (a definition, an
+  // import, an alias, `?.(`, `["..."]`), so none reaches a new caller unseen
+  const TEXT_MATCHED = /\b(?:matchCodexTranscript|matchCodexFirstExchange|loadedConversation|matchShortCodexAnswers|lastTurnConversation|opencodeTitled|opencodeSessionsTitled)\b/;
+  const NAMED: Record<string, number> = {
+    "server/codex.ts": 21,
+    "server/herdr-core/adapter.ts": 3,
+    "server/herdr-core/runtime.ts": 3,
+    "server/opencode.ts": 1,
+  };
+
+  it("names the text matchers no more often and nowhere new", () => {
+    const found = matches(serverCode(), TEXT_MATCHED);
+    const count = (file: string) => found.filter((use) => use.file === file).length;
+    fail(found.filter((use) => count(use.file) > (NAMED[use.file] ?? 0)).map((use) => use.at),
+      "Do not tie a pane to a conversation by its text: take what the agent or the pane's own process tells (served or held in codexTranscriptPath), or open the terminal.");
+    fail(Object.entries(NAMED).filter(([file, pinned]) => count(file) < pinned).map(([file]) => file),
+      "These files name the text matchers less often now: lower their count in NAMED in server/conventions.test.ts.");
+  });
+});
+
 describe("remote PC bundle boundary", () => {
   // scripts/build-remote-bundle.ts ships server/, shared/ and integrations/ but not src/ or relay/: code
   // there that imports either loads from a checkout, where every check runs, and not on a remote PC (#2220)
@@ -357,7 +381,7 @@ describe("server entries", () => {
   // path works only from a checkout.
   const START_BY_PATH = /\bprocess\.execPath\s*,\s*\[?\s*(?:join\s*\(|resolve\s*\(|["'`][^"'`\n]*\.(?:ts|tsx|js|mjs)["'`])/;
   const ALLOWED: Record<string, string> = {
-    "server/supervisor.ts": "installs the Rust PTY host with the script of a release checked out from source, which only the source updater makes",
+    "server/rust-host-install.ts": "installs the Rust PTY host with the script of a release checked out from source, which only the source updater makes",
     "server/updater.ts": "builds a release checked out from source with that release's own scripts",
   };
 

@@ -1,6 +1,7 @@
+import type { AskedQuestion } from "../../shared/askQuestions.ts";
 import type { DialogReader } from "./registry.ts";
-import type { InteractivePrompt, InteractivePromptAnswer, InteractivePromptStep } from "../../shared/protocol.ts";
-import { ANSI_RE, KEY, type AnswerStep, type CardWords, type OmpFormChoices, type OmpFormChoiceWindow, type ParsedPrompt, type PromptDraft, finishPrompt, findLastIndex, keySteps, navigationKeys, own } from "./shared.ts";
+import type { InteractivePromptAnswer, InteractivePromptStep } from "../../shared/protocol.ts";
+import { ANSI_RE, KEY, type AnswerStep, type CardWords, type OmpFormChoices, type OmpFormChoiceWindow, type ParsedPrompt, type PromptDraft, type PromptInternal, finishPrompt, findLastIndex, keySteps, navigationKeys, own } from "./shared.ts";
 import { formChoiceGroups } from "./omp-form-html.ts";
 
 /**
@@ -148,7 +149,7 @@ function toggleKeys(checked: readonly boolean[], desired: ReadonlySet<number>, f
   return { keys, cursor };
 }
 
-type Field = { question: CardWords; draft: PromptDraft; internal: Omit<ParsedPrompt, keyof InteractivePrompt | "responder"> };
+type Field = { question: CardWords; draft: PromptDraft; internal: Omit<PromptInternal, "responder"> };
 
 /**
  * The choice group under the cursor. In a scrolled box it can run past an edge: past the top when no caption is above
@@ -222,7 +223,7 @@ function choiceCard(group: OmpFormChoices, body: string | null, cut: boolean): F
     },
     internal: {
       menuLabels: [...labels, ...(otherIndex === null ? [] : ["Other"])], selectedIndex: cursor,
-      checkedOptionIndices: checked.flatMap((ticked, index) => ticked ? [index] : []), customMenuIndex: otherIndex, rejectWithEscapeIndex: null,
+      checkedOptionIndices: checked.flatMap((ticked, index) => ticked ? [index] : []), customMenuIndex: otherIndex,
       ...(otherIndex === null ? {} : { customSteps: typedOther }),
       // Space ticks, and Enter leaves the group once something is ticked (it would tick the focused box of an empty one).
       // Other is ticked while it holds text, and Space there would type one: emptying its text unticks it
@@ -232,6 +233,46 @@ function choiceCard(group: OmpFormChoices, body: string | null, cut: boolean): F
         return keySteps([...keys, ...untick, KEY.enter]);
       } } : {}),
     },
+  };
+}
+
+/**
+ * Match a complete displayed choice group to the legacy `questions` shape omp 19 converts to a form.
+ * The conversion draws `<label> — <description>` but submits the clean label as the input value, so the
+ * original question remains the semantic authority. Only exact, complete rows prove the binding; clipped
+ * or ambiguous rows stay unverified rather than gaining guessed descriptions.
+ */
+export function bindLegacyFormChoiceGroup(parsed: ParsedPrompt, asked: AskedQuestion, questionIndex: number): ParsedPrompt | null {
+  const window: OmpFormChoiceWindow | undefined = parsed.ompFormChoices;
+  if (!window || window.shown.labels.length === 0) return parsed;
+  const { shown } = window;
+  const compact = (text: string): string => text.replace(/\s+/gu, " ").trim();
+  const display = asked.options.map((option) => `${option.label}${option.description === null ? "" : ` — ${option.description}`}`);
+  const addsOther = asked.options.length > 1 && !asked.options.some((option) => /^\s*other\b/iu.test(option.label));
+  // two options drawn alike (a label holding " — " beside a label and description) cannot be told apart by row
+  if (new Set(display.map(compact)).size !== display.length
+    || asked.multi !== shown.multi || compact(parsed.question) !== compact(asked.question)
+    || shown.labels.length !== display.length || shown.labels.some((label, index) => compact(label) !== compact(display[index]!))
+    || (shown.other !== null) !== addsOther) return null;
+  const field = choiceCard({
+    labels: asked.options.map((option) => option.label), multi: asked.multi, caption: shown.caption,
+    checked: shown.checked, cursor: shown.cursor, other: shown.other,
+  }, null, false);
+  const whole = finishPrompt("omp", field.draft, { ...field.internal, responder: "omp-form" });
+  const restored = whole.options.map((option, index) => ({ ...option, description: asked.options[index]?.description ?? null }));
+  const kept = Object.entries(parsed.own_text ?? {}).filter(([key]) => key !== "question" && key !== "labels");
+  const ownText = { ...Object.fromEntries(kept), ...whole.own_text };
+  return {
+    ...parsed,
+    ...(asked.multi ? {} : { ompFormRadioGroup: questionIndex }),
+    // A click carries an index, so the raw rows and the restored option list must never share an id.
+    id: `${parsed.id}@${whole.id}`,
+    question: whole.question, options: restored, custom_option_index: whole.custom_option_index,
+    default_option_index: whole.default_option_index, default_option_indices: whole.default_option_indices,
+    default_custom_text: whole.default_custom_text, checks_with_text: whole.checks_with_text,
+    own_text: Object.keys(ownText).length > 0 ? ownText : undefined,
+    menuLabels: whole.menuLabels, selectedIndex: whole.selectedIndex, checkedOptionIndices: whole.checkedOptionIndices,
+    customMenuIndex: whole.customMenuIndex, customSteps: whole.customSteps, multiSteps: whole.multiSteps,
   };
 }
 
@@ -322,7 +363,7 @@ function dropdownField(rows: readonly string[], at: number, block: Block, contex
         multi_select: false, custom_option_index: null, default_option_index: 0,
       },
       internal: {
-        menuLabels: [value[1]!, "Show all choices"], selectedIndex: 0, checkedOptionIndices: [], customMenuIndex: null, rejectWithEscapeIndex: null,
+        menuLabels: [value[1]!, "Show all choices"], selectedIndex: 0,
         optionSteps: [keySteps([KEY.enter]), keySteps([KEY.space])],
       },
     };
@@ -350,7 +391,7 @@ function dropdownField(rows: readonly string[], at: number, block: Block, contex
       multi_select: false, custom_option_index: null, default_option_index: current >= 0 ? current : null,
     },
     // ↑/↓ move the highlight and Enter picks it and closes the list (the field keeps the focus)
-    internal: { menuLabels: options.map((option) => option.label), selectedIndex: highlight, checkedOptionIndices: [], customMenuIndex: null, rejectWithEscapeIndex: null },
+    internal: { menuLabels: options.map((option) => option.label), selectedIndex: highlight },
   };
 }
 
@@ -377,7 +418,7 @@ function textField(rows: readonly string[], at: number, block: Block, context: s
       ...(value ? { default_custom_text: value } : {}),
     },
     internal: {
-      menuLabels: ["Type your answer"], selectedIndex: 0, checkedOptionIndices: [], customMenuIndex: 0, rejectWithEscapeIndex: null,
+      menuLabels: ["Type your answer"], selectedIndex: 0, customMenuIndex: 0,
       customSteps: (text: string) => typedSteps(text, multiline),
     },
   };
@@ -457,7 +498,7 @@ function parseOmpForm(screen: string, allowMultilineDraft = false): ParsedPrompt
       ...navigation,
     }, {
       ...nativeSteps,
-      responder: "omp-form", menuLabels: ["Submit"], selectedIndex: 0, checkedOptionIndices: [], customMenuIndex: null, rejectWithEscapeIndex: null,
+      responder: "omp-form", menuLabels: ["Submit"], selectedIndex: 0,
       optionSteps: [keySteps([KEY.enter])],
     }, hashed);
   }

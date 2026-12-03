@@ -9,16 +9,17 @@ import type { RemovalEvidence } from "./removal-evidence.ts";
 export function deviceStoreRows(
   stores: { stateDir: string; serverId: () => string | null; pc: PcAccountState; journal: DeviceJournal; removals: RemovalEvidence },
   devices: DeviceStore,
-  live?: Pick<AccountRowPorts, "checkFreshness" | "releaseOf" | "admits" | "rowsWritten">,
+  live?: Pick<AccountRowPorts, "checkFreshness" | "releaseOf" | "admits">,
 ) {
   const { stateDir, serverId, pc, journal, removals } = stores;
   return accountRowsFor(stateDir, serverId, {
     evidence: removals,
+    requiresApproval: () => devices.requiresListedApproval(),
     ...listNotices(journal, removals, entry => devices.publish(entry)),
     settleNotices: rows => devices.settleListNotices(rows),
     closeSessions: id => devices.closeAccountSessions(id),
     heldByDevicesJson: key => devices.hasKey(key),
-    serviceStep2Off: () => pc.serviceStep2Off() && !devices.listFollowed(),
+    serviceStep2Off: () => pc.serviceStep2Off(),
     admits: () => false, // The replay-only store admits nobody and schedules no timers.
     now: () => Date.now(),
     ...(live ? { setTimeout: (run: () => void, ms: number) => devices.waitClock().setTimeout(run, ms), ...live } : {}),

@@ -242,8 +242,8 @@ final class WebPageController: NSObject, ObservableObject {
     }
 
     /// Safari's own end of the user agent, then this app's name. A web view sends neither by itself, and
-    /// the terminal's Korean input goes by "Safari" (xterm.js's Hangul handling, patches/), as do the
-    /// client's device names; "OvisMac" tells the client it runs in this app (src/lib/nativeApp.ts).
+    /// the terminal's Korean input goes by "Safari" (the Hangul handling in src/lib/terminalInput/);
+    /// "OvisMac" tells the client it runs in this app (src/lib/nativeApp.ts) and names the device "Ovis app".
     /// The web view is the system's WebKit, the one the installed Safari uses, so it reports that version.
     static let userAgentSuffix: String = {
         let safari = Bundle(path: "/Applications/Safari.app")?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
@@ -256,6 +256,15 @@ final class WebPageController: NSObject, ObservableObject {
         webView.evaluateJavaScript("document.getElementById('root')?.childElementCount ?? 0") { [weak self] result, _ in
             if (result as? Int ?? 0) == 0 { self?.reload() }
         }
+    }
+
+    /// Asks the page for its Settings (src/lib/shortcuts.ts), whatever key Settings has there, or none. A page
+    /// from a server too old to answer gets Settings' long-standing key, ⌘⇧, instead.
+    func openSettings() {
+        webView.evaluateJavaScript("""
+        if (window.dispatchEvent(new Event('ovis:open-settings', { cancelable: true })))
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: ',', code: 'Comma', metaKey: true, shiftKey: true }))
+        """)
     }
 
     /// The page's unsent drafts, read before it goes for a page at another address (another port is

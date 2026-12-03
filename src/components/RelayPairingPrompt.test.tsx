@@ -6,7 +6,8 @@ import type { RelayPairingRequest } from "../../shared/protocol.ts";
 import { translate } from "../lib/i18n.ts";
 import { SettingsProvider } from "../lib/settings.ts";
 import { useFocusTrap } from "../lib/useFocusTrap.ts";
-import { APPROVE_KEY_GUARD_MS, APPROVE_POINTER_GUARD_MS, INPUT_AGE_MAX_MS, RelayPairingPrompt, aroundDigits, deadlineOf, firstJoinPrompts, inputAge, listAddPrompts, pendingKeyPrompts, secondsLeft, takesFocus } from "./RelayPairingPrompt.tsx";
+import { useListedApprovalPrompt } from "./PcDeviceApproval.tsx";
+import { APPROVE_KEY_GUARD_MS, APPROVE_POINTER_GUARD_MS, INPUT_AGE_MAX_MS, RelayPairingPrompt, aroundDigits, deadlineOf, firstJoinPrompts, inputAge, pendingKeyPrompts, secondsLeft, takesFocus } from "./RelayPairingPrompt.tsx";
 
 const AT = Date.parse("2026-11-10T00:00:00.000Z");
 const request = (over: Partial<RelayPairingRequest> = {}): RelayPairingRequest => ({ id: "p1", label: "Hako's iPhone", digits: "725403", expires_at: new Date(AT + 90_000).toISOString(), ...over });
@@ -127,6 +128,51 @@ describe("the PC's prompt for a device waiting for approval", () => {
   const SECOND_CLICK = { detail: 2 };
   const approveOf = (prompt: HTMLElement) => prompt.querySelectorAll("button")[0]!;
   const approved = () => decided.map(([, body]) => (body as { id: string }).id);
+
+  it("a listed card survives a failed poll and updates when the PC answers again", async () => {
+    let status = 503, label = "First phone";
+    Object.defineProperty(globalThis, "fetch", { configurable: true, value: async () => Response.json({
+      required: true, requests: [{ request: label, key: "key", label, at: new Date(AT).toISOString() }],
+    }, { status }) });
+    function Listed() { return <RelayPairingPrompt pairings={useListedApprovalPrompt(true)} />; }
+    await draw(<SettingsProvider><Listed /></SettingsProvider>);
+    expect(prompts(page.container)).toHaveLength(0);
+    status = 200;
+    await act(async () => jest.advanceTimersByTime(5000));
+    expect(text(one(page.container, '[data-own-window="listed"]'))).toContain("First phone");
+    status = 503;
+    await act(async () => jest.advanceTimersByTime(5000));
+    expect(text(one(page.container, '[data-own-window="listed"]'))).toContain("First phone");
+    status = 200; label = "Second phone";
+    await act(async () => jest.advanceTimersByTime(5000));
+    expect(text(one(page.container, '[data-own-window="listed"]'))).toContain("Second phone");
+  });
+
+  it("a listed card reports a refused Allow and sends Decline without the legacy Allow field", async () => {
+    const row = { request: "a".repeat(32), key: "key", label: "Phone", at: new Date(AT).toISOString() };
+    let waiting = true;
+    Object.defineProperty(globalThis, "fetch", { configurable: true, value: async (input: unknown, init?: RequestInit) => {
+      const path = new URL(String(input), "http://localhost").pathname;
+      if (init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        decided.push([path, body]);
+        if (body.request === row.request) return new Response(null, { status: 409 });
+        if (body.decline === row.request) waiting = false;
+      }
+      return Response.json({ required: false, requests: waiting ? [row] : [] });
+    } });
+    function Listed() { return <RelayPairingPrompt pairings={useListedApprovalPrompt(true)} />; }
+    await draw(<SettingsProvider><Listed /></SettingsProvider>);
+    const prompt = one(page.container, '[data-own-window="listed"]');
+    jest.setSystemTime(AT + APPROVE_POINTER_GUARD_MS + 1);
+    await act(async () => click(approveOf(prompt), POINTER));
+    expect(one(prompt, '[role="alert"]').textContent).toContain("409");
+    const decline = [...prompt.querySelectorAll("button")].find(button => text(button) === "Decline");
+    if (!decline) throw new Error("Missing Decline");
+    await act(async () => click(decline, POINTER));
+    expect(decided).toEqual([["/api/account/approval", { key: row.key, request: row.request }], ["/api/account/approval", { key: row.key, decline: row.request }]]);
+    expect(prompts(page.container)).toHaveLength(0);
+  });
 
   it("tells the owner to type the number on the other device when this PC waits to be added", async () => {
     const [prompt] = prompts(await show([request({ local_only: true })]));
@@ -522,8 +568,6 @@ describe("the PC's prompt for a device waiting for approval", () => {
       { id: "j1", label: "Android · Chrome", asked_at: asked, left_ms: 60_000, digits: "725403" },
       // a join a member could approve is typed in Settings, never tapped here
       { id: "j2", label: "Tablet", asked_at: asked, left_ms: 60_000 },
-      // and one this PC cannot let in (an app that knows no signed list) is allowed nowhere: its card says why
-      { id: "j3", label: "Old phone", asked_at: asked, left_ms: 60_000, digits: "111222", list_unknown: true },
     ]));
     const [prompt, ...more] = prompts(root);
     expect(more).toEqual([]);
@@ -552,27 +596,6 @@ describe("the PC's prompt for a device waiting for approval", () => {
     // refusing only narrows: it goes the way the PC's waiting list always declined a key
     await act(async () => { prompt!.querySelectorAll("button")[1]!.click(); });
     expect(decided).toEqual([["/api/account/confirm-page", null], ["/api/devices/pending/decline", { id: "a".repeat(32) }]]);
-  });
-
-  it("shows this PC's own window the number of its add by the account's list, and answers for that add: The numbers match, or Cancel", async () => {
-    const until = new Date(AT + 120_000).toISOString();
-    const shown = { state: "number" as const, run: "0123456789abcdef", account: "acct_1", list: "ab".repeat(32), digits: "482913", until };
-    expect(listAddPrompts({ ...shown, state: "waiting" })).toEqual([]);
-    expect(listAddPrompts(null)).toEqual([]);
-    const [prompt, ...more] = prompts(await show(listAddPrompts(shown)));
-    expect(more).toEqual([]);
-    expect(sentence(prompt!)).toBe("This PC is being added to your account. Does the device adding it show 482 913?");
-    expect(left(prompt!)).toBe("120 s left");
-    const checks = [...prompt!.querySelectorAll('[data-testid="relay-pairing-check"]')].map(text);
-    expect(checks).toEqual([` · ${translate("en", "Confirm only if that device shows the same number")}`]);
-    expect([...prompt!.querySelectorAll("button")].map(text)).toEqual(["The numbers match", "Cancel"]);
-    // the yes waits out the guard as any approval does, and names the number it was shown with its add
-    await act(async () => { click(approveOf(prompt!), POINTER); });
-    expect(decided).toEqual([]);
-    await act(async () => { jest.advanceTimersByTime(APPROVE_POINTER_GUARD_MS); });
-    await act(async () => { click(approveOf(prompt!), POINTER); });
-    await act(async () => { click(prompt!.querySelectorAll("button")[1]!, KEY); });
-    expect(decided).toEqual([["/api/account/list/add/confirm", { run: "0123456789abcdef", digits: "482913" }], ["/api/account/list/add/cancel", { run: "0123456789abcdef" }]]);
   });
 
   it("still approves and declines through decideRelayPairing", async () => {

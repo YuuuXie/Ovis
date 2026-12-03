@@ -3,6 +3,7 @@ import { receiptResumeId } from "./receiptResume.ts";
 import { ACCOUNT_OPENS_ALL_CAPABILITY, type NoticeAnswer, type NoticeSeen } from "../../shared/account-devices-api.ts";
 import { OUTPUT_STALLED_CLOSE_CODE } from "../../shared/terminal-flow.ts";
 import { promptSet } from "../../shared/secret-prompt.ts";
+import type { BrowserInput } from "../../shared/browser-input.ts";
 import { ConnectionTrace } from "./connectionTrace.ts";
 import { abandonNativeReads, getTransport, type Transport, type WebSocketLike } from "./transport.ts";
 
@@ -495,7 +496,7 @@ export class HerdrSocket {
         // never send an unknown frame to an older bridge or replay a hidden/detached chat.
         if (first && this.features.has("conversation-watch")) {
           for (const paneId of this.attached.keys()) {
-            if (this.conversationWanted.has(paneId)) this.rawSend({ type: "conversation-watch", pane_id: paneId, enabled: true });
+            if (this.conversationWanted.has(paneId)) this.rawSend({ type: "conversation-watch", pane_id: paneId, enabled: true, visible_cards: true });
           }
         }
         if (this.features.has("watch")) {
@@ -941,7 +942,7 @@ export class HerdrSocket {
     this.attached.set(paneId, { cols, rows, keepSize, releaseSizeOwed: !keepSize, windowsFit });
     this.send({ type: "attach", pane_id: paneId, cols, rows, flow_control: "ack", ...(windowsFit ? { windows_fit: true } : {}), receipt_resume_id: receiptResumeId(), ...(keepSize ? { keep_size: true } : {}) });
     if (this.conversationWanted.has(paneId) && this.features.has("conversation-watch")) {
-      this.send({ type: "conversation-watch", pane_id: paneId, enabled: true });
+      this.send({ type: "conversation-watch", pane_id: paneId, enabled: true, visible_cards: true });
     }
     if (this.stopped) {
       this.stopped = false;
@@ -956,7 +957,7 @@ export class HerdrSocket {
     if (enabled) this.conversationWanted.add(paneId);
     else this.conversationWanted.delete(paneId);
     if (this.attached.has(paneId) && this.features.has("conversation-watch")) {
-      this.send({ type: "conversation-watch", pane_id: paneId, enabled });
+      this.send({ type: "conversation-watch", pane_id: paneId, enabled, ...(enabled ? { visible_cards: true } : {}) });
     }
   }
 
@@ -1087,9 +1088,39 @@ export class HerdrSocket {
     return this.features.has("conversation-search");
   }
 
+  /** whether the PC runs a browser of its own for its agents (server/browser-host/host.ts) */
+  hostsBrowser(): boolean {
+    return this.features.has("server-browser");
+  }
+
+  /** whether the PC would, but has no Chrome or Edge, so its owner may download Chrome for Testing for it (server/browser-host/download.ts) */
+  offersBrowserDownload(): boolean {
+    return this.features.has("server-browser-download");
+  }
+
+  /** whether this connection may take an agent's tab of that browser from its agent (server/browser-host/control.ts) */
+  controlsBrowser(): boolean {
+    return this.connected && this.mode === "interact" && this.features.has("browser-control");
+  }
+
+  /** takes an agent's tab of the PC's own browser, or gives it back; never queued or replayed: a hold ends with its connection */
+  browserControl(tab: string, action: "take" | "give"): void {
+    this.send({ type: "browser-control", tab, action });
+  }
+
+  /** the holder's input in that tab */
+  browserInput(tab: string, input: BrowserInput): void {
+    this.send({ type: "browser-input", tab, input });
+  }
+
   /** Whether this connection may take a held pane from another web bridge: a server that knows how, and not observing. */
   canTakeOver(): boolean {
     return this.connected && this.mode === "interact" && this.features.has("take-over");
+  }
+
+  /** Whether this PC answers FAP for a device (POST /api/fap, stage 4): the chat's Stop then goes through its driver. */
+  drivesFap(): boolean {
+    return this.connected && this.mode === "interact" && this.features.has("fap-events");
   }
 
   /** Explicitly takes the pane's attach slot; never queued or replayed on reconnect. */

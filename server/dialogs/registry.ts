@@ -4,7 +4,7 @@ import { claudeModelListWaits, CLAUDE_EFFORT_GUARD_RE } from "./claude.ts";
 import { codexModelListWaits } from "./codex.ts";
 import { copilotOtherEditor } from "./copilot-question.ts";
 import { hermesModalWaits } from "./hermes.ts";
-import { agyWriteInWaits } from "./agy.ts";
+import { agyApprovalLeftToTerminal, agyApprovalWaits, agyWriteInWaits } from "./agy.ts";
 import { kiroApprovalLeftToTerminal, kiroApprovalWaits } from "./kiro.ts";
 import type { DialogReader, OmoAsk } from "./shared.ts";
 import { agentPickerOwnsScreen } from "./fallback.ts";
@@ -26,7 +26,7 @@ export const SCREEN_READ_AGENTS: ReadonlySet<string> = new Set(["claude", "omp",
  * no reader knows: a chat message would pick a row, so it is refused, and the fallback card answers the picker.
  */
 export function agentPickerWaits(agent: string, screen: string): boolean {
-  return !SCREEN_READ_AGENTS.has(agent) && (agentPickerOwnsScreen(screen) || (agent === "kiro" && kiroApprovalWaits(screen)));
+  return !SCREEN_READ_AGENTS.has(agent) && (agentPickerOwnsScreen(screen) || (agent === "kiro" && kiroApprovalWaits(screen)) || (agent === "agy" && agyApprovalWaits(screen)));
 }
 
 export function readersFor(agent: string): readonly DialogReader[] {
@@ -40,6 +40,7 @@ export const registry = {
   },
   waits(agent: string, screen: string): boolean {
     return (agent === "pi" && isPiQuestionnaireScreen(screen)) || claudeModelListWaits(screen) || claudeModelListWaits(screen, CLAUDE_EFFORT_GUARD_RE) || (agent === "codex" && codexModelListWaits(screen))
-      || (agent === "copilot" && copilotOtherEditor(screen)) || (agent === "hermes" && hermesModalWaits(screen)) || (agent === "agy" && agyWriteInWaits(screen)) || (agent === "kiro" && kiroApprovalLeftToTerminal(screen));
+      || (agent === "copilot" && copilotOtherEditor(screen)) || (agent === "hermes" && hermesModalWaits(screen))
+      || (agent === "agy" && (agyWriteInWaits(screen) || agyApprovalLeftToTerminal(screen))) || (agent === "kiro" && kiroApprovalLeftToTerminal(screen));
   },
 };

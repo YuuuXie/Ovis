@@ -148,6 +148,13 @@ Publish regenerates this document from the binaries it will attach and compares 
 the release. Older installers never read the companion. New ones skip only the keeper if the companion,
 signature or binary is missing, damaged or for another server; a bad main manifest still fails the install.
 
+The Ovis launcher (`crates/ovis-launcher`, the process `plugin start` leaves running) is signed the same way in its
+own companion, `ovis-launcher-server.json` + `.sig`, which also names `windows-x64` (`ovis-launcher-windows-x64.exe`,
+built by the `build-windows` job of `pty-sidecar.yml`; the PTY host and keeper have no Windows build). `install.sh`,
+`install.ps1` and `scripts/server-install.ts` put a verified copy at `<server root>/bin/ovis-launcher(.exe)` with its
+`.json` record, and skip only the launcher when anything about it fails; `publish` regenerates and `cmp`s this
+companion too (`bun scripts/build-server.ts launcher-manifest`).
+
 `bun scripts/build-server.ts verify <dir> --expect-version <X.Y.Z>` checks a downloaded set against the committed key
 (`--public-key <base64>` names another, for a test's own release), and stops at the first part that fails, with one
 line naming it (exit 1):
@@ -373,6 +380,21 @@ daily actives by country come from the telemetry database instead:
 run `bunx wrangler login` from `telemetry/` once, then
 `bun scripts/telemetry-report.ts --out <file.md>` from the repository root
 ([telemetry/README.md](../telemetry/README.md#reading-the-counts)).
+
+## Agent CLI versions
+
+Ovis reads an agent as data only on the versions it was measured on: its approval hook's
+(`supports` of each adapter in [`server/approvals/adapters.ts`](../server/approvals/adapters.ts)),
+Codex's own server's (`tested.sdk` in [`shared/agents/codex.json`](../shared/agents/codex.json), which
+`supportsCodexServer` in [`server/approvals/codex.ts`](../server/approvals/codex.ts) reads; the server's log names a
+version outside it once), and Prime Agent's daemon protocol, which its ACP child
+and its pane's chat use (0.10). A release outside them runs without
+that link: Ovis reads the agent's terminal without a word, and pi, which asks nothing itself, runs
+commands without the approval dialog the hook adds. `bun scripts/harness-drift.ts` reads each
+agent's latest version from the npm registry (Prime Agent's from its GitHub releases) and prints a table of the agents whose latest release
+is outside its window, or could not be read, and exits 1 when there is one. For a release outside,
+measure it, then widen the window in its adapter, in Codex's `tested.sdk`, or for Prime Agent in the script's
+`HARNESSES`; an unread one is run again later (GitHub answers 403 once its hourly limit for an unsigned caller is used). A new hooked agent needs its npm package in the script's `RELEASES`.
 
 ## Stored-format changes
 

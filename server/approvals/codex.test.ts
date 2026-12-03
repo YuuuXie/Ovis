@@ -4,9 +4,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 
-import { createHash } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
 import { chmodSync, symlinkSync } from "node:fs";
-import { codexAnswer, codexCard, codexDecision, CodexServers, launcherScript, onServedStatus, privateChain, privateFolder, serverArgs, servedQuestions, servedStatus, servedTurnEnd, servedPlan, servedTurn, servesCommands, serverSocket, shellScript, supportsCodexServer } from "./codex.ts";
+import { codexAnswer, codexCard, codexDecision, CodexServers, launcherScript, onServedStatus, privateChain, privateFolder, serverArgs, servedQuestions, servedStatus, servedTurnEnd, servedPlan, servedTurn, servedWaitsOnNone, servesCommands, serverSocket, shellScript, supportsCodexServer, servedModels, servedModelChange } from "./codex.ts";
 import * as rollout from "../codex.ts";
 import { ConversationMonitor } from "../conversation-monitor.ts";
 import { paneConversation } from "../conversation.ts";
@@ -119,9 +119,28 @@ describe("the command a card shows", () => {
     expect(hub.shown("w1:p1", { command: "make check", kind: "command" })?.command).toBe("make check");
   });
 
+  it("moves a request held before its terminal's address was known to that terminal, where its answer still settles it", () => {
+    const hub = new ApprovalHub(join(root(), "h"), []);
+    cleanups.push(() => hub.stop());
+    const answers: (string | null)[] = [];
+    hub.hold("fap-1", { kind: "codex", decision: codexDecision }, codexCard(RECORDED.method, RECORDED.params)!, decision => answers.push(decision));
+    hub.rebind("fap-1", "t9");
+    expect([hub.held("fap-1").length, hub.held("t9").map(card => card.command)]).toEqual([0, ["ls -la"]]);
+    expect(hub.answer("t9", { command: "ls -la", kind: "command" }, hub.held("t9")[0]!.id, "deny")).toBeTrue();
+    expect([answers, hub.held("t9")]).toEqual([["deny"], []]);
+  });
+
   it("comes from the recorded request with its reason and where it runs", () => {
     expect(codexCard(RECORDED.method, RECORDED.params))
       .toEqual({ command: "ls -la", description: "Do you approve running ls -la in the workspace with escalated permissions?\nin /home/user/work", dialog: "command" });
+  });
+
+  // the same approval recorded from each later Codex measured, its TUI on its own server (read-only sandbox, on-request)
+  it.each(["0.172.0", "0.173.0"])("comes the same way from Codex %s's request, and answers it the same way", (version) => {
+    const recorded = JSON.parse(readFileSync(join(import.meta.dir, "..", "fixtures", `codex-app-server-approval-${version}.json`), "utf8")) as typeof RECORDED;
+    expect(codexCard(recorded.method, recorded.params)).toEqual({ command: "touch ovis-probe.txt", description: `${String(recorded.params["reason"])}\nin /home/user/work`, dialog: "command" });
+    expect(codexAnswer(recorded.method, recorded.params, "allow")).toEqual({ decision: "accept" });
+    expect(codexAnswer(recorded.method, recorded.params, "deny")).toEqual({ decision: "cancel" });
   });
 
   it("tells two runs of one command apart by where they run and what more they may do", () => {
@@ -171,8 +190,14 @@ describe("which launches run on their own server", () => {
   it("takes only the Codex versions measured, and the arguments Ovis launches with", () => {
     expect(supportsCodexServer("0.169.0")).toBe(true);
     expect(supportsCodexServer("0.171.0")).toBe(true);
+    expect(supportsCodexServer("0.172.0")).toBe(true);
+    expect(supportsCodexServer("0.173.0")).toBe(true);
     expect(supportsCodexServer("0.168.9")).toBe(false);
-    expect(supportsCodexServer("0.172.0")).toBe(false);
+    expect(supportsCodexServer("0.174.0")).toBe(false);
+    // read as the server's initialize names it: a suffix neither lets a version through nor keeps one out
+    expect(supportsCodexServer("0.174.0+vendor")).toBe(false);
+    expect(supportsCodexServer("0.175.0-alpha.6")).toBe(false);
+    expect(supportsCodexServer("0.173.0-alpha.5")).toBe(true);
     expect(serverArgs(["--sandbox", "read-only", "--ask-for-approval", "on-request", "--model", "gpt-6", "-c", "model_reasoning_effort=high", "--", "hi -c x"]))
       .toEqual({ server: ["-c", "model_reasoning_effort=high"], tui: ["--sandbox", "read-only", "--ask-for-approval", "on-request", "--model", "gpt-6", "-c", "model_reasoning_effort=high", "--", "hi -c x"] });
     expect(serverArgs(["--config=a=1", "--enable", "x"])?.server).toEqual(["--config", "a=1", "--enable", "x"]);
@@ -185,7 +210,15 @@ describe("which launches run on their own server", () => {
     const hub = new ApprovalHub(join(root(), "h"), []);
     const servers = new CodexServers(hub, { tmp: root() });
     cleanups.push(() => servers.stop());
-    expect(servers.launch("w1:p1", ["--model", "m"], "0.168.0")).toBeNull();
+    const warned = spyOn(console, "warn").mockImplementation(() => {});
+    cleanups.push(() => warned.mockRestore());
+    // versions no other run of this process has launched: the log names each once per process
+    const older = `0.168.${randomInt(1_000, 1_000_000)}`, newer = `0.174.${randomInt(1_000, 1_000_000)}`;
+    expect(servers.launch("w1:p1", ["--model", "m"], older)).toBeNull();
+    expect(servers.launch("w1:p1", ["--model", "m"], newer)).toBeNull();
+    expect(servers.launch("w1:p1", ["--model", "m"], `${newer}-alpha.1`)).toBeNull();
+    expect(warned.mock.calls.map(([line]) => String(line).match(/Codex (\S+) is outside/)?.[1])).toEqual([older, newer]);
+    expect(servers.launch("w1:p1", ["--model", "m"], "0.173.0")).not.toBeNull();
     expect(servers.launch("w1:p1", ["resume", "x"], "0.171.0")).toBeNull();
     expect(servers.launch("w1:p1", ["--model", "m"], null)).toBeNull();
     const program = servers.launch("w1:p1", ["--model", "m"], "0.171.0")!;
@@ -644,7 +677,7 @@ describe("Ovis on the pane's Codex server", () => {
         { type: "session_meta", payload: { id: threadId, cwd: dir } },
         { type: "turn_context", payload: { model: "gpt-6.2-sol", effort: "low" } },
       ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
-      transcript.mockResolvedValue(path);
+      transcript.mockResolvedValue({ path, how: "inferred" });
     };
     return { paneId, dir, show, conversation: () => paneConversation(paneId, dir) };
   }
@@ -849,6 +882,67 @@ describe("Ovis on the pane's Codex server", () => {
       expect(await sent).toMatchObject({ turn: "started" });
     });
 
+    /** A FAP child's Codex: its TUI starts the thread as Ovis connects, told idle with no turn, and 0.171.0 refuses a resume before that turn. */
+    async function fresh() {
+      const { codex } = launched("0.171.0", [THREAD]);
+      codex.refuseResume(THREAD);
+      await codex.next((message) => message["method"] === "thread/loaded/list");
+      codex.send({ method: "thread/started", params: { thread: { id: THREAD, parentThreadId: null, ephemeral: false, status: { type: "idle" }, turns: [] } } });
+      await read(codex);
+      return codex;
+    }
+    const thread = (status: string) => ({ id: THREAD, parentThreadId: null, ephemeral: false, status: { type: status, activeFlags: [] } });
+
+    it("starts the first turn of a thread Codex just started idle", async () => {
+      const codex = await fresh();
+      const sent = send();
+      const start = await Promise.race([request(codex, "turn/start"), sent.then((answer) => { throw new Error(`nothing went: ${JSON.stringify(answer)}`); })]);
+      codex.send({ id: start["id"], result: TURN.response });
+      expect(await sent).toMatchObject({ turn: "started" });
+    });
+
+    it.each(["its idle status", "a first resume answered idle"])("tells that first turn's end by %s where Ovis did not follow the thread, as Codex told its turn/completed to no one Ovis", async (by) => {
+      const codex = await fresh();
+      const turn = await taken(codex);
+      if (by === "its idle status") codex.refuseResume(THREAD);
+      else codex.resumeWith(THREAD, thread("idle"));
+      const before = codex.received.length;
+      codex.send({ method: "thread/status/changed", params: { threadId: THREAD, status: { type: "active", activeFlags: [] } } });
+      // the server answers the resume this starts as it takes it: whatever is sent after comes behind that answer
+      await codex.next((message) => message["method"] === "thread/resume" && (message["params"] as Message)["threadId"] === THREAD && codex.received.indexOf(message) >= before);
+      if (by === "its idle status") {
+        expect(await soFar(codex, turn.over)).toBe("pending");
+        codex.send({ method: "thread/status/changed", params: { threadId: THREAD, status: { type: "idle" } } });
+      }
+      expect(await soFar(codex, turn.over)).toBe(true);
+    });
+
+    it("sends no second turn on the announced thread after a first that named no turn back", async () => {
+      const codex = await fresh();
+      const sent = send();
+      const start = await request(codex, "turn/start");
+      codex.send({ id: start["id"], error: { code: -32603, message: "internal error" } });
+      expect(await sent).toBe("unknown");
+      expect(await send()).toBe("unsent");
+      expect(codex.received.filter((message) => message["method"] === "turn/start")).toHaveLength(1);
+    });
+
+    it("takes no late idle announcement over the turn the thread was since heard to run", async () => {
+      const { codex } = launched("0.171.0", [THREAD]);
+      codex.resumeWith(THREAD, thread("active"));
+      await codex.next((message) => message["method"] === "thread/resume");
+      codex.send({ method: "turn/started", params: { threadId: THREAD, turn: { id: "u1" } } });
+      codex.send({ method: "thread/started", params: { thread: { ...thread("idle"), turns: [] } } });
+      await read(codex);
+      expect(await send()).toMatchObject({ turn: "running" });
+      expect(codex.received.some((message) => message["method"] === "turn/start")).toBe(false);
+    });
+
+    it("does not tell question cards that none waits on a thread it never followed", async () => {
+      await fresh();
+      expect(servedWaitsOnNone("w1:p1")).toBe(false);
+    });
+
     it.each(["another thread is loaded", "the sender may no longer write"])("sends nothing when %s", async (scenario) => {
       const codex = await atRest(scenario === "another thread is loaded" ? [THREAD, "other"] : [THREAD]);
       const sent = send(() => scenario !== "the sender may no longer write");
@@ -1047,7 +1141,7 @@ describe("Ovis on the pane's Codex server", () => {
 
     it("reads the one it holds, with no screen or folder evidence, and proves its file", async () => {
       const { first, home, proofs, lookup } = pane("afterFirstAnswer", "\u203a Ask Codex to do anything");
-      expect(await lookup()).toBe(first);
+      expect(await lookup()).toEqual({ path: first, how: "served" });
       const file = statSync(first, { bigint: true });
       expect(proofs.get(first)).toBe(`${file.dev}:${file.ino}`);
       expect(await rollout.codexOpenRollout("w1:p1", null, home)).toBe(first);
@@ -1065,7 +1159,7 @@ describe("Ovis on the pane's Codex server", () => {
       said(first, FIRST, answer);
       const next = String(((recorded.read[NEW]!)["thread"] as Message)["path"]);
       said(next, NEW, "The second conversation answers something else entirely, about a thread that was started anew.");
-      expect(await lookup()).toBe(first);
+      expect(await lookup()).toEqual({ path: first, how: "inferred" });
     });
 
     it("after a /new, tells the new one by short answers the screen shows under their prompts", async () => {
@@ -1077,7 +1171,7 @@ describe("Ovis on the pane's Codex server", () => {
         { type: "event_msg", payload: { type: "user_message", message: "And at sunset?" } },
         { type: "event_msg", payload: { type: "agent_message", message: "At sunset it turns orange, pink and deep red." } },
       ].map((entry) => JSON.stringify(entry)).join("\n") + "\n", { flag: "a" });
-      expect(await lookup()).toBe(next);
+      expect(await lookup()).toEqual({ path: next, how: "inferred" });
     });
 
     it("takes none when an answer the screen shows was given in another of them too, as in a fork", async () => {
@@ -1265,11 +1359,95 @@ describe("Ovis on the pane's Codex server", () => {
     expect(codex.received.filter((message) => message["method"] === "thread/settings/update")).toEqual([]);
   });
 
+  // model/list as Codex 0.171.0 answered it in an isolated CODEX_HOME (two of its models, one hidden one added)
+  const MODELS = { data: [
+    { id: "gpt-6.2-sol", model: "gpt-6.2-sol", displayName: "GPT-6.2-Sol", hidden: false, defaultReasoningEffort: "low",
+      supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"].map((reasoningEffort) => ({ reasoningEffort, description: "" })) },
+    { id: "gpt-5.5", model: "gpt-5.5", displayName: "GPT-5.5", hidden: false, defaultReasoningEffort: "medium",
+      supportedReasoningEfforts: ["low", "medium", "high", "xhigh"].map((reasoningEffort) => ({ reasoningEffort, description: "" })) },
+    { id: "codex-auto-review", model: "codex-auto-review", displayName: "Auto review", hidden: true, defaultReasoningEffort: "low", supportedReasoningEfforts: [] },
+  ], nextCursor: null };
+
+  it("lists the models Codex offers, its hidden ones aside, with the efforts of the one the pane's thread runs and that model's default marked", async () => {
+    const { codex } = launched("0.171.0", ["t1"]);
+    await running(codex);
+    codex.send({ method: "thread/settings/updated", params: { threadId: "t1", threadSettings: { model: "gpt-5.5", effort: "high" } } });
+    await read(codex);
+    const listed = servedModels("w1:p1");
+    codex.send({ id: (await request(codex, "model/list"))["id"], result: MODELS });
+    expect(await listed).toEqual({
+      via: "codex", models: [{ id: "gpt-6.2-sol", label: "GPT-6.2-Sol" }, { id: "gpt-5.5", label: "GPT-5.5" }],
+      efforts: [{ id: "low", label: "low" }, { id: "medium", label: "medium", default: true }, { id: "high", label: "high" }, { id: "xhigh", label: "xhigh" }],
+      current: { model: "gpt-5.5", effort: "high" },
+    });
+    // asked once per connection
+    await servedModels("w1:p1");
+    expect(codex.received.filter((message) => message["method"] === "model/list")).toHaveLength(1);
+  });
+
+  it("sets a model for the thread's next turns as /model does, and answers with the settings Codex reads back", async () => {
+    const thread = { id: "t1", parentThreadId: null, ephemeral: false, model: "gpt-6.2-sol", reasoningEffort: "low" };
+    const { codex } = launched("0.171.0", ["t1"], { t1: () => ({ thread }) });
+    await running(codex);
+    codex.send({ method: "thread/settings/updated", params: { threadId: "t1", threadSettings: { model: "gpt-6.2-sol", effort: "low" } } });
+    idle(codex);
+    await read(codex);
+    const changed = servedModelChange("w1:p1", "t1", { model: "gpt-5.5" });
+    const update = await request(codex, "thread/settings/update");
+    expect(update["params"]).toEqual({ threadId: "t1", model: "gpt-5.5" });
+    // Codex moves to the model's own default effort with it: what it reads back is shown, not what was asked
+    Object.assign(thread, { model: "gpt-5.5", reasoningEffort: "medium" });
+    codex.send({ id: update["id"], result: {} });
+    expect(await changed).toBe("applied");
+    expect(servedStatus("w1:p1")?.settings).toMatchObject({ model: "gpt-5.5", effort: "medium" });
+  });
+
+  it("reads back a change to a thread with no turn yet, which Codex subscribes Ovis to and tells nothing of", async () => {
+    // measured on 0.171.0 with the TUI and Ovis as two clients: before its first turn the thread has no rollout, so
+    // Ovis's thread/resume is refused and thread/settings/updated goes to the TUI alone; thread/read says the settings
+    const thread = { id: "t1", parentThreadId: null, ephemeral: false, status: { type: "idle" }, model: "gpt-6.2-astra", reasoningEffort: "low" };
+    const { codex } = launched("0.171.0", ["t1"], { t1: () => ({ thread }) });
+    await codex.next((message) => message["method"] === "thread/loaded/list");
+    codex.refuseResume("t1");
+    codex.send({ method: "thread/started", params: { thread } });
+    await read(codex);
+    const listed = servedModels("w1:p1");
+    codex.send({ id: (await request(codex, "model/list"))["id"], result: MODELS });
+    expect((await listed)?.current).toEqual({ model: "gpt-6.2-astra", effort: "low" });
+    for (const [change, settings] of [[{ effort: "medium" }, { reasoningEffort: "medium" }], [{ model: "gpt-6.2-sol" }, { model: "gpt-6.2-sol" }]] as const) {
+      const changed = servedModelChange("w1:p1", "t1", change);
+      const update = await codex.next((message) => message["method"] === "thread/settings/update" && JSON.stringify(message["params"]) === JSON.stringify({ threadId: "t1", ...change }));
+      Object.assign(thread, settings);
+      codex.send({ id: update["id"], result: {} });
+      expect(await changed).toBe("applied");
+    }
+    expect((await servedModels("w1:p1"))?.current).toEqual({ model: "gpt-6.2-sol", effort: "medium" });
+    expect(servedStatus("w1:p1")?.settings).toMatchObject({ model: "gpt-6.2-sol", effort: "medium" });
+  });
+
+  it("sends no change while another thread is loaded, and calls one Codex refused refused", async () => {
+    const other = launched("0.171.0", ["t1", "t9"]);
+    await running(other.codex);
+    expect(await servedModelChange("w1:p1", "t1", { effort: "high" })).toBe("unsent");
+    expect(await servedModelChange("w1:p1", "t2", { effort: "high" })).toBe("unsent");
+    expect(other.codex.received.filter((message) => message["method"] === "thread/settings/update")).toEqual([]);
+    other.servers.stop();
+    const { codex } = launched("0.171.0", ["t1"]);
+    await running(codex);
+    const refused = servedModelChange("w1:p1", "t1", { effort: "bogus" });
+    codex.send({ id: (await request(codex, "thread/settings/update"))["id"], error: { code: -32600, message: "unknown variant" } });
+    expect(await refused).toBe("refused");
+  });
+
   it("leaves a server of a version not measured to the TUI and the screen", async () => {
-    const { hub, codex } = launched("0.172.0");
+    const warned = spyOn(console, "warn").mockImplementation(() => {});
+    cleanups.push(() => warned.mockRestore());
+    const version = `0.174.${randomInt(1_000, 1_000_000)}`;
+    const { hub, codex } = launched(version);
     await codex.connected;
     await codex.closed;
     expect(codex.received.map((message) => message["method"])).toEqual(["initialize"]);
+    expect(warned.mock.calls.some(([line]) => String(line).includes(`Codex ${version} is outside`))).toBeTrue();
     expect(hub.held("w1:p1")).toEqual([]);
     expect(servedTurnEnd("w1:p1")).toBeNull();
   });

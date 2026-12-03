@@ -143,7 +143,7 @@ it.each([
     socket: id === LOCAL_MACHINE ? socket : new HerdrSocket(`ws://localhost/ws?pc=${id}`),
   }));
   function Probe() {
-    return useAccountDeviceNotices({ machines, machineSessions, selectedMachineId: LOCAL_MACHINE, pageServerId: serverId });
+    return useAccountDeviceNotices({ machines, machineSessions, selectedMachineId: LOCAL_MACHINE, pageServerId: serverId }).notices;
   }
   try {
     machineSessions.get(LOCAL_MACHINE);
@@ -277,7 +277,7 @@ async function setupItsMe({
   desk.open();
   if (!localOnly) lab.open();
   function Notices({ selected }: { selected: string }) {
-    return useAccountDeviceNotices({ machines, machineSessions: registry, selectedMachineId: selected, pageServerId: undefined });
+    return useAccountDeviceNotices({ machines, machineSessions: registry, selectedMachineId: selected, pageServerId: undefined }).notices;
   }
   await view.render(<SettingsProvider><Notices selected="local" /></SettingsProvider>);
   const select = (selected: string) => view.render(<SettingsProvider><Notices selected={selected} /></SettingsProvider>);
@@ -309,6 +309,12 @@ it("a device is never shown the notice of its own admission: one about this sign
   expect(shown()).toHaveLength(0);
   await act(async () => { desk.read({ type: "device-notice", notice: deviceNotice({ id: "b".repeat(32), seq: 2, row: "tablet", key: other }) }); });
   expect(shown()).toHaveLength(1);
+});
+
+it("keeps the admission visible without It's me while a listed key needs Allow", async () => {
+  const { view, actions } = await setupItsMe({ admission: deviceNotice({ row: "waiting-phone", approval_required: true }) });
+  expect(view.container.querySelectorAll('[data-testid="device-notice"]')).toHaveLength(1);
+  expect(actions()).toHaveLength(0);
 });
 
 it("T53, T57: It's me uses only the admission PC's socket and retries only until that PC confirms", async () => {
@@ -611,7 +617,7 @@ async function notMePage(options: {
     // drawn: false is the App behind its access gate, which runs the hook but draws none of it
     function Probe() {
       const drawn = useAccountDeviceNotices({ machines, machineSessions: sessions, selectedMachineId: LOCAL_MACHINE, pageServerId: "a".repeat(32) });
-      return options.drawn === false ? null : drawn;
+      return options.drawn === false ? null : drawn.notices;
     }
     sessions.get(LOCAL_MACHINE);
     await page.render(<SettingsProvider><Probe /></SettingsProvider>);
@@ -704,11 +710,9 @@ it("S32-1: a final refusal from the service shows the line with no Try again, an
 });
 
 it("F6: Not me claims the account's number of the device, not the PC's own admission number, so the account service keeps the block too", async () => {
-  // an account with no list on the migrate switch, its four devices numbered by the account service; this is the first
+  // an account whose four devices the account service numbered; this is the first
   const fake = new FakeAccountService();
   fake.opensAll = true;
-  fake.listAccounts = "*";
-  fake.listMigrateAccounts = "acct";
   const keys = await Promise.all([newKey(), newKey(), newKey(), newKey()]);
   const tokens = keys.map(() => fake.issueToken("acct"));
   expect(keys.map((key, at) => fake.registerSessionKey(tokens[at]!, key.public_spki, `Device ${at + 1}`))).toEqual([1, 2, 3, 4]);

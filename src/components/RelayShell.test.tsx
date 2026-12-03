@@ -2,17 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, jest, mock } from "bun:tes
 import { act, createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { openPage, reactProps, type Page } from "../lib/page.fixture.ts";
-import type { AccountList } from "../lib/account/accountList.ts";
-import { LIST_WRITE_WAITING_EVENT } from "../lib/account/listWrite.ts";
 import type { MyPc } from "../lib/account/myPcs.ts";
-import { setPageAccountList } from "../lib/account/pageList.ts";
 import { endPairCodeComposition, typePairCode } from "../lib/pairCodeInput.ts";
 import { SettingsProvider } from "../lib/settings.ts";
 import { signInLink } from "./ConnectPhoneDialog.tsx";
 import { keyIdGroups } from "./KeyId.tsx";
 import * as AccountJoinRequestsModule from "./AccountJoinRequests.tsx";
 import { ADD_PC_FROM_KEY } from "./MachineSidebar.tsx";
-import * as NewPcNoticesModule from "./NewPcNotices.tsx";
 import { leaveAddEntry, RelayShell, type RelayShellProps } from "./RelayShell.tsx";
 import * as UnconfirmedPcNoticesModule from "./UnconfirmedPcNotices.tsx";
 
@@ -135,21 +131,6 @@ describe("the front page's account part", () => {
     expect(rowsOf(out)).toEqual([[`/s/${"a".repeat(32)}/`, "old-desk Relay Update needed"]]);
   });
 
-  it("says of a PC that the account's list does not hold that it is not in the list yet, and of a list this device cannot read, above the rows", () => {
-    const join = { server_public_key: "k", relay: "wss://relay.example" };
-    const pcs = [{ ...pc("c".repeat(32), "desk", "needs-approval"), join, byList: true as const }, { ...pc("d".repeat(32), "old-box", "needs-approval"), join, notInList: true as const }];
-    const html = render({ ...props({ kind: "empty", account: { kind: "signed-in", provider: "github", error: null, pcs } }), scoped: false, onSignIn: none });
-    expect(rowsOf(html)).toEqual([[`/s/${"c".repeat(32)}/`, "desk Relay On"], [`/s/${"d".repeat(32)}/`, "old-box Relay Not in your account&#x27;s list yet On"]]);
-    expect(html).not.toContain("data-list-unread");
-    // a copy only a newer app reads, and one that does not read: one line each, and every row marked
-    const marked = [{ ...pc("c".repeat(32), "desk", "needs-approval"), join, notInList: true as const }, { ...pc("d".repeat(32), "old-box", "needs-approval"), join, notInList: true as const }];
-    const newer = render({ ...props({ kind: "empty", account: { kind: "signed-in", provider: "github", error: null, pcs: marked, list: "newer" } }), scoped: false, onSignIn: none });
-    expect(newer).toContain("This device cannot read your account&#x27;s list. Update the app.");
-    expect(rowsOf(newer).map(([, text]) => text)).toEqual(["desk Relay Not in your account&#x27;s list yet On", "old-box Relay Not in your account&#x27;s list yet On"]);
-    const damaged = render({ ...props({ kind: "empty", account: { kind: "signed-in", provider: "github", error: null, pcs: marked, list: "damaged" } }), scoped: false, onSignIn: none });
-    expect(damaged).toMatch(/data-list-unread="damaged"[^>]*>This device cannot read your account&#x27;s list\. Sign out and in again on this device, then allow it from another device\.</);
-  });
-
   it("lists on My PCs this device's own PCs and then the account's it can open, each once, by way and state, whatever the address", () => {
     const devices = [saved("a".repeat(32), "p620"), saved("b".repeat(32), "nuc")];
     const pcStatus = new Map([["a".repeat(32), { kind: "answered", route: "relay", rttMs: 40 }], ["b".repeat(32), { kind: "offline", reason: "pc" }]] as const);
@@ -185,14 +166,14 @@ describe("the front page's account part", () => {
     const pcStatus = new Map([
       ["a".repeat(32), { kind: "answered", route: "lan", rttMs: 9 }],
       ["b".repeat(32), { kind: "answered", route: "relay", relay: "wss://relay-ap.ovis.sh", rttMs: 148 }],
-      ["c".repeat(32), { kind: "offline", reason: "pc" }],
+      ["c".repeat(32), { kind: "offline", reason: "pc", at: Date.now() }],
     ] as const);
     const html = render({ ...props({ kind: "list", devices: [device("a".repeat(32), "home"), device("b".repeat(32), "office"), device("c".repeat(32), "laptop")] }), scoped: false, pcStatus, onCheckPcs: none });
     const text = html.replace(/<[^>]+>/g, "");
     expect(text).toContain("homeAnswers · Same Wi-Fi, direct · 9 ms");
     expect(text).toContain("officeAnswers · Seoul relay · 148 ms");
     expect(html).toContain('<span class="connection-slow">148 ms</span>');
-    expect(text).toContain("laptopMachine offlineIts Ovis relay or power is off, it has no network, or Ovis is not running on it.");
+    expect(text).toContain("laptopMachine offlineThe relay answered, but the PC did not. Checked just now.");
     expect(html.indexOf("Check now")).toBeLessThan(html.indexOf("home"));
     expect(text).not.toContain("Connected");
   });
@@ -297,36 +278,6 @@ describe("the hosted front page", () => {
       } });
     };
     const button = (label: string) => { const found = buttons(label); if (found.length !== 1) throw new Error(`${found.length} buttons say ${label}`); return found[0]!; };
-
-    it("puts up the card of a change that still waits when another change is refused for it, and the card acts on that request alone", async () => {
-      const first = { account: "acct", list: "5c".repeat(32), key: "member", on: { seq: 3, hash: "aa".repeat(32) }, place: { seq: 4, hash: "bb".repeat(32) }, for: "allow:k", at: 1 };
-      const calls: string[] = [];
-      let waits: typeof first | null = first;
-      setPageAccountList({
-        waiting: async () => waits, cancel: async (given: typeof first) => { calls.push(`cancel ${given.place.hash}`); },
-        sync: async () => { calls.push("sync"); throw new Error("nothing is sent in this test"); },
-        subscribe: () => () => {}, view: () => ({ account: null, reached: false, status: { at: "off" }, devices: [], pcs: [] }),
-        // Add PC's relay tab asks every page list whether this device may write it (InvitePc): this one may not
-        writer: () => null,
-      } as unknown as AccountList);
-      const cards = () => all('[data-testid="list-allow-notice"]');
-      const refusedElsewhere = async (): Promise<void> => { await act(async () => { browser.window.dispatchEvent(new browser.window.Event(LIST_WRITE_WAITING_EVENT)); await Promise.resolve(); await Promise.resolve(); }); };
-      try {
-        await mount({ ...props({ kind: "empty", account: { kind: "signed-in", provider: "google", error: null, pcs: [] } }), scoped: false, onSignIn: () => {} });
-        expect(cards()).toHaveLength(0);
-        // a Remove on this screen was refused because an earlier change still waits
-        await refusedElsewhere();
-        expect(cards().map(textOf).join("")).toContain("An earlier change is still waiting");
-        // Cancel lets go of the request the card was put up for
-        await act(async () => { button("Cancel").click(); await Promise.resolve(); await Promise.resolve(); });
-        expect([calls, cards().length]).toEqual([[`cancel ${first.place.hash}`], 0]);
-        // put up again; another change took the place meanwhile: Try again on this card sends nothing of it
-        await refusedElsewhere();
-        waits = { ...first, place: { seq: 4, hash: "cc".repeat(32) }, for: "remove-pc:x" };
-        await act(async () => { button("Try again").click(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
-        expect([calls, cards().length]).toEqual([[`cancel ${first.place.hash}`], 0]);
-      } finally { setPageAccountList(null); }
-    });
 
     describe("a pairing's step frame", () => {
       const offer = { v: 1 as const, server_id: EXPECTED, server_public_key: "k", relay: "wss://relay.example", name: "Desk" };
@@ -636,22 +587,19 @@ describe("the hosted front page", () => {
       expect(view()).toBe("my-pcs");
     });
 
-    it("tells of the account's news on My PCs (a new PC with its one-tap removal, a join request, a PC to confirm), and not on Add PC's tabs", async () => {
+    it("tells of the account's news on My PCs (a join request, a PC to confirm), and not on Add PC's tabs", async () => {
       // These components can mount without any current notice to draw. Mark their real output for this test.
-      const { NewPcNotices } = NewPcNoticesModule;
       const { AccountJoinRequests } = AccountJoinRequestsModule;
       const { UnconfirmedPcNotices } = UnconfirmedPcNoticesModule;
-      await mock.module("./NewPcNotices.tsx", () => ({ NewPcNotices: () => <><span data-notice-probe="new-pc" /><NewPcNotices /></> }));
       await mock.module("./AccountJoinRequests.tsx", () => ({ AccountJoinRequests: () => <><span data-notice-probe="join-requests" /><AccountJoinRequests /></> }));
       await mock.module("./UnconfirmedPcNotices.tsx", () => ({ UnconfirmedPcNotices: (props: Parameters<typeof UnconfirmedPcNotices>[0]) => <><span data-notice-probe="unconfirmed-pc" /><UnconfirmedPcNotices {...props} /></> }));
       try {
         await mount(signedIn(four()));
-        const notices = () => ["new-pc", "join-requests", "unconfirmed-pc"].map((name) => all(`[data-notice-probe="${name}"]`).filter(shown).length);
-        expect(notices()).toEqual([1, 1, 1]);
+        const notices = () => ["join-requests", "unconfirmed-pc"].map((name) => all(`[data-notice-probe="${name}"]`).filter(shown).length);
+        expect(notices()).toEqual([1, 1]);
         await openAdd();
-        expect(notices()).toEqual([0, 0, 0]);
+        expect(notices()).toEqual([0, 0]);
       } finally {
-        await mock.module("./NewPcNotices.tsx", () => ({ NewPcNotices }));
         await mock.module("./AccountJoinRequests.tsx", () => ({ AccountJoinRequests }));
         await mock.module("./UnconfirmedPcNotices.tsx", () => ({ UnconfirmedPcNotices }));
       }
@@ -902,7 +850,7 @@ describe("the hosted front page", () => {
         const alerts = () => all('[role="alert"]').map(textOf);
         expect(alerts().join(" ")).toContain("Another app on this phone took the address the SSH PC opens on (127.0.0.1:41234)");
         await act(async () => { element<HTMLButtonElement>('button[class="relay-add-saved-pc"]').click(); });
-        expect(alerts()).toContain("desk.tail1e211e.ts.net was not found. Check the name, or open the address Ovis shows under Settings → Devices and PCs → Add a connection on the PC. This is a Tailscale address, and Tailscale may be off on this phone: turn it on in the Tailscale app.");
+        expect(alerts()).toContain("desk.tail1e211e.ts.net was not found. Check the name, or open the address Ovis shows under Settings → PCs & devices on the PC. This is a Tailscale address, and Tailscale may be off on this phone: turn it on in the Tailscale app.");
         expect(alerts()).not.toContain("unknown-host");
       } finally {
         if (capacitor) Object.defineProperty(globalThis, "Capacitor", capacitor);
@@ -1012,27 +960,42 @@ describe("the hosted front page", () => {
         }
       });
 
-      it("believes the account service over a WebView that says offline: its answer takes the line away and a row opens, asked again on each open", async () => {
-        // a Galaxy Z Flip6's WebView said navigator.onLine === false all along on working Wi-Fi (app 1.0.7)
-        const meta = document.createElement("meta");
-        meta.setAttribute("name", "ovis-account-service");
-        meta.setAttribute("content", "https://account.example");
-        document.head.append(meta);
-        const asks: { readonly url: string; readonly answer: ReturnType<typeof Promise.withResolvers<Response>> }[] = [];
+      type Ask = { readonly url: string; readonly answer: ReturnType<typeof Promise.withResolvers<Response>> };
+      /** fetch as the screen's asks reach it, each answered by the test (settle); `restore` puts the real one back */
+      const heldAsks = (): { readonly asks: Ask[]; restore(): void } => {
+        const asks: Ask[] = [];
         const realFetch = globalThis.fetch;
         globalThis.fetch = Object.assign(async (input: Request | string | URL): Promise<Response> => {
           const answer = Promise.withResolvers<Response>();
           asks.push({ url: String(input), answer });
           return await answer.promise;
         }, { preconnect: realFetch.preconnect });
-        const settle = async (ask: { readonly answer: ReturnType<typeof Promise.withResolvers<Response>> }, answered: boolean): Promise<void> => {
-          await act(async () => {
-            if (answered) ask.answer.resolve(new Response(null, { status: 200 }));
-            else ask.answer.reject(new TypeError("Failed to fetch"));
-            await ask.answer.promise.catch(() => undefined);
-            for (let turn = 0; turn < 3; turn++) await Promise.resolve();
-          });
-        };
+        return { asks, restore: () => { globalThis.fetch = realFetch; } };
+      };
+      const settle = async (ask: Ask, answered: boolean): Promise<void> => {
+        await act(async () => {
+          // any answer is a network, an error status too (a static host has no /api/health)
+          if (answered) ask.answer.resolve(new Response(null, { status: 404 }));
+          // no answer within CHECK_NETWORK_MS: the ask's own timeout ends it
+          else ask.answer.reject(new DOMException("The operation timed out.", "TimeoutError"));
+          await ask.answer.promise.catch(() => undefined);
+          for (let turn = 0; turn < 3; turn++) await Promise.resolve();
+        });
+      };
+
+      // a Galaxy Z Flip6's WebView said navigator.onLine === false all along on working Wi-Fi (app 1.0.7); a shell built
+      // with no account service (OVIS_ACCOUNT_SERVICE_URL=off) asks its own origin instead, under /api/, which no worker answers
+      for (const [asked, service, url] of [
+        ["the account service", "https://account.example", "https://account.example/v1/providers"],
+        ["its own origin, with no account service,", null, "https://app.ovis.sh/api/health"],
+      ] as const) it(`believes ${asked} over a WebView that says offline: its answer takes the line away and a row opens, asked again on each open`, async () => {
+        if (service !== null) {
+          const meta = document.createElement("meta");
+          meta.setAttribute("name", "ovis-account-service");
+          meta.setAttribute("content", service);
+          document.head.append(meta);
+        }
+        const { asks, restore } = heldAsks();
         const relayRow = () => element<HTMLAnchorElement>("a", element('li[data-pc-way="relay"]'));
         const assigned: string[] = [];
         (window.location as unknown as { assign: (href: string) => void }).assign = (href) => { assigned.push(href); };
@@ -1040,45 +1003,88 @@ describe("the hosted front page", () => {
           offline(true);
           await mount(offlinePage());
           // the screen asks on its own as it starts watching; no answer: the device is offline, as before
-          expect(asks.map((ask) => ask.url)).toEqual(["https://account.example/v1/providers"]);
+          expect(asks.map((ask) => ask.url)).toEqual([url]);
           await settle(asks[0]!, false);
           expect(alerts()).toEqual(["This device is not connected to the internet. Try again"]);
-          // Try again asks again, and its answer takes the line away
-          await act(async () => { one("button", all<HTMLButtonElement>("button").filter((node) => textOf(node) === "Try again" && shown(node))).click(); });
-          expect(asks).toHaveLength(2);
-          await settle(asks[1]!, true);
-          expect(alerts().filter((text) => text.includes("internet"))).toEqual([]);
-          // a tap asks once more rather than trusting that answer, and goes to the PC's page once it answers
+          // a tap asks, and Try again while that ask is out replaces it: the tap waits for Try again's answer, which takes
+          // the line away, and goes to the PC's page
           let held = 0;
           await act(async () => { if (clickLink(relayRow())) held++; });
+          await act(async () => { one("button", all<HTMLButtonElement>("button").filter((node) => textOf(node) === "Try again" && shown(node))).click(); });
           expect([held, asks.length, assigned]).toEqual([1, 3, []]);
+          await settle(asks[1]!, true);
+          expect(assigned).toEqual([]);
           await settle(asks[2]!, true);
+          expect(alerts().filter((text) => text.includes("internet"))).toEqual([]);
           expect(assigned).toEqual([`/s/${ids.mac}/`]);
+          // a later tap asks once more rather than trusting that answer, and goes there once it answers
+          await act(async () => { if (clickLink(relayRow())) held++; });
+          expect([held, asks.length]).toEqual([2, 4]);
+          await settle(asks[3]!, true);
+          expect(assigned).toHaveLength(2);
           // the network gone since, with the flag still false: the next tap's ask goes unanswered, and the row says so
           await act(async () => { if (clickLink(relayRow())) held++; });
-          await settle(asks[3]!, false);
-          expect(assigned).toHaveLength(1);
+          await settle(asks[4]!, false);
+          expect(assigned).toHaveLength(2);
           expect(alerts()).toContain("Connect this device to the internet to open the PC.");
         } finally {
-          globalThis.fetch = realFetch;
+          restore();
+          offline(false);
+        }
+      });
+
+      it("holds a tap on a paired PC of a page with no account until the network answers, and shows the offline line when it does not", async () => {
+        const { asks, restore } = heldAsks();
+        const assigned: string[] = [];
+        (window.location as unknown as { assign: (href: string) => void }).assign = (href) => { assigned.push(href); };
+        const row = () => element<HTMLAnchorElement>('a[class="relay-shell-pc"]');
+        try {
+          offline(true);
+          await mount({ ...props({ kind: "list", devices: [device(ids.mac, "MacBook", AP)] }), scoped: false });
+          await settle(asks[0]!, true);
+          expect(alerts()).toEqual([]);
+          // the earlier answer is not trusted: the tap asks again, and no answer opens nothing and says the device is offline
+          let held = 0;
+          await act(async () => { if (clickLink(row())) held++; });
+          expect([held, asks.length]).toEqual([1, 2]);
+          await settle(asks[1]!, false);
+          expect([assigned, alerts()]).toEqual([[], ["This device is not connected to the internet. Try again"]]);
+          await act(async () => { if (clickLink(row())) held++; });
+          await settle(asks[2]!, true);
+          expect(assigned).toEqual([`/s/${ids.mac}/`]);
+        } finally {
+          restore();
           offline(false);
         }
       });
 
       it("says this device, in a browser, and opens nothing while it is offline", async () => {
+        // no network at all: even the page's own origin does not answer
+        const asked: string[] = [];
+        const realFetch = globalThis.fetch;
+        globalThis.fetch = Object.assign(async (input: Request | string | URL): Promise<Response> => {
+          asked.push(String(input));
+          throw new TypeError("Failed to fetch");
+        }, { preconnect: realFetch.preconnect });
+        const assigned: string[] = [];
+        (window.location as unknown as { assign: (href: string) => void }).assign = (href) => { assigned.push(href); };
         offline(true);
         try {
           await mount(offlinePage());
+          await act(async () => { for (let turn = 0; turn < 3; turn++) await Promise.resolve(); });
           expect(alerts()).toEqual(["This device is not connected to the internet. Try again"]);
           let held = 0;
           await act(async () => { if (clickLink(element<HTMLAnchorElement>("a", element('li[data-pc-way="relay"]')))) held++; });
+          await act(async () => { for (let turn = 0; turn < 3; turn++) await Promise.resolve(); });
           expect(held).toBe(1);
           expect(alerts()).toContain("Connect this device to the internet to open the PC.");
+          expect([new Set(asked), assigned]).toEqual([new Set(["https://app.ovis.sh/api/health"]), []]);
           // online, a row opens its page as before
           await act(async () => { offline(false); });
           await act(async () => { if (clickLink(element<HTMLAnchorElement>("a", element('li[data-pc-way="relay"]')))) held++; });
           expect(held).toBe(1);
         } finally {
+          globalThis.fetch = realFetch;
           (navigator as { onLine?: boolean }).onLine = true;
         }
       });
@@ -1683,6 +1689,35 @@ describe("the hosted front page", () => {
       }
     });
 
+    it("says a scanned sign-in QR code signs a PC in, and opens nothing, on any account service and offline too", async () => {
+      let scanned = "";
+      const assigned: string[] = [];
+      (window.location as unknown as { assign: (href: string) => void }).assign = (href) => { assigned.push(href); };
+      const called: string[] = [];
+      const capacitor = Object.getOwnPropertyDescriptor(globalThis, "Capacitor");
+      Object.defineProperty(globalThis, "Capacitor", { configurable: true, value: {
+        isNativePlatform: () => true, getPlatform: () => "ios",
+        PluginHeaders: [{ name: "HerdrShell", methods: [{ name: "open" }] }, { name: "CapacitorBarcodeScanner", methods: [{ name: "scanBarcode" }] }],
+        nativePromise: async (plugin: string, method: string) => { called.push(`${plugin}.${method}`); return method === "scanBarcode" ? { ScanResult: scanned } : {}; },
+      } });
+      try {
+        // a page with no account service named (a build with accounts off): the link is known by its shape alone
+        await mount({ ...props({ kind: "empty", account: { kind: "signed-in", provider: "google", error: null, pcs: [] } }), scoped: false, onSignIn: none });
+        await openAdd();
+        for (const [qr, offline] of [["https://account.ovis.sh/link?code=ABCD-EFGH", false], ["https://account-staging.example.workers.dev/link?code=WXYZ-2345", true]] as const) {
+          scanned = qr;
+          Object.defineProperty(window.navigator, "onLine", { configurable: true, writable: true, value: !offline });
+          await act(async () => { element<HTMLButtonElement>('button[data-action="scan-qr"]').click(); });
+          expect([qr, all('[role="alert"]').map(textOf)]).toEqual([qr, ["That QR code signs a PC in to an Ovis account, and adds no PC here. To finish that sign-in, scan it with the phone's camera app."]]);
+        }
+        expect(called).toEqual(["CapacitorBarcodeScanner.scanBarcode", "CapacitorBarcodeScanner.scanBarcode"]);
+        expect(assigned).toEqual([]);
+      } finally {
+        if (capacitor) Object.defineProperty(globalThis, "Capacitor", capacitor);
+        else Reflect.deleteProperty(globalThis, "Capacitor");
+      }
+    });
+
     it("hands SSH from the SSH tab's first field to the phone app's own SSH screen, with Add by address under it, and offers no SSH in a browser", async () => {
       const called: string[] = [];
       const shown = { ...props({ kind: "empty", account: { kind: "signed-in", provider: "google", error: null, pcs: [] } }), scoped: false, onSignIn: none } satisfies RelayShellProps;
@@ -1722,53 +1757,50 @@ describe("the hosted front page", () => {
       }
     });
 
-    it("opens My PCs when asked by its address (/#add), and types a code in its Add PC signed out, coming back to it after", async () => {
+    it("opens Add PC itself when asked by its address (/#add), types a code there signed out, and goes back to the PC it came from", async () => {
       (window.location as { hash?: string }).hash = "#add";
+      const went: string[] = [];
+      (window.history as { back: () => void }).back = () => { went.push("back"); };
       sessionStorage.setItem(ADD_PC_FROM_KEY, `/s/${ids.desk}/`);
       const shown = { ...props({ kind: "list", devices: [device(ids.desk, "p620", AP)], account: { kind: "signed-out", error: null } }), scoped: false, onSignIn: none, addEntry: true };
       await mount(shown);
-      expect(title()).toBe("Your PCs");
+      expect(view()).toBe("add-pc");
       expect(back()).toHaveLength(1);
-      await openAdd();
       await typeCode("ABCDE-12345");
       // the lookup and a failure stay in Add PC's own field
       await browser.render(createElement(SettingsProvider, { children: createElement(RelayShell, { ...shown, state: { kind: "code-entry", failure: "no-pc" } }) }));
       expect(view()).toBe("add-pc");
       expect(all<HTMLInputElement>('input[name="code"]')).toHaveLength(1);
-      // Cancel: back on Add PC, whose Back is the list that still goes back to the PC
+      // Cancel: back on Add PC, whose Back goes back to the PC page, not to a list of PCs to pick from
       await browser.render(createElement(SettingsProvider, { children: createElement(RelayShell, shown) }));
       expect(view()).toBe("add-pc");
       await act(async () => { back()[0]!.click(); });
-      expect(view()).toBe("my-pcs");
-      expect(back()).toHaveLength(1);
+      expect(went).toEqual(["back"]);
     });
 
     it("takes a code typed in /#add's Add PC on to the pairing dialog once it found its PC, signed in too", async () => {
       (window.location as { hash?: string }).hash = "#add";
       const shown = { ...signedIn(four()), addEntry: true };
       await mount(shown);
-      await openAdd();
+      expect(view()).toBe("add-pc");
       await typeCode("ABCDE-12345");
       await browser.render(createElement(SettingsProvider, { children: createElement(RelayShell, { ...shown, state: { kind: "code-compare", offer: { v: 1, server_id: ids.mini, server_public_key: "k", relay: AP, code: "ABCDE-12345", name: "Mac mini" } } }) }));
       expect(dialog().getAttribute("data-pair-dialog")).toBe("compare");
     });
 
-    it("marks on /#add the PC it was opened from In use now instead of its state, and its Back goes back to that PC, leaving My PCs without one", async () => {
+    it("opens no list of PCs to pick from on /#add, signed in: Add PC's Back goes back to the PC it was opened from, the mark serving that opening alone", async () => {
       (window.location as { hash?: string }).hash = "#add";
       const went: string[] = [];
       (window.history as { back: () => void }).back = () => { went.push("back"); };
       sessionStorage.setItem(ADD_PC_FROM_KEY, `/s/${ids.home}/`);
       await mount({ ...signedIn(four()), addEntry: true });
-      expect(title()).toBe("Your PCs");
-      expect(rowTexts()).toEqual([["relay", "Desk PCRelayOn"], ["relay", "MacBookRelay"], ["relay", "Home serverRelayIn use now"], ["relay", "Mac miniRelayOn"]]);
-      // the mark serves that one opening alone
+      expect(view()).toBe("add-pc");
       expect(sessionStorage.getItem(ADD_PC_FROM_KEY)).toBeNull();
       await act(async () => { back()[0]!.click(); });
       expect(went).toEqual(["back"]);
-      // the front page it leaves for is My PCs, with no Back and no mark, and never the dashboard
+      // the front page it leaves for is My PCs, with no Back and no mark
       expect(back()).toHaveLength(0);
       expect(title()).toBe("Your PCs");
-      expect(rowTexts().map(([, text]) => text)).toContain("Home serverRelayOff");
     });
 
     const forgets = () => all<HTMLButtonElement>('button[data-action="forget-pc"]').filter(shown);
@@ -2232,7 +2264,7 @@ describe("pairing with a typed code", () => {
     const html = render(props({ kind: "code-entry", failure: "no-pc" }));
     expect(html).toMatch(/<input[^>]*name="code"/);
     expect(html).not.toMatch(/<input[^>]*name="code"[^>]*value=/);
-    expect(html).toContain("Settings → Devices and PCs → Add a connection → Ovis relay");
+    expect(html).toContain("Settings → PCs &amp; devices");
     expect(html).not.toContain("older Ovis");
     expect(html).toContain("No PC shows this code");
   });

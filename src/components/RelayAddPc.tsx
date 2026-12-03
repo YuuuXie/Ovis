@@ -98,15 +98,15 @@ export function openFailureText(t: Translate, url: URL, code: string | undefined
   const tailscale = tailnetHost(url.hostname.replace(/^\[|\]$/g, "")) ? ` ${t("This is a Tailscale address, and Tailscale may be off on this phone: turn it on in the Tailscale app.")}` : "";
   switch (code) {
     case "cancelled": return "";
-    case "not-ovis": return t("{host} answered{status}, but it is not Ovis: another web server, or herdr itself, which the app cannot open. Open the address Ovis shows under Settings → Devices and PCs → Add a connection on the PC.", { host, status: /^HTTP \d{3}$/.test(message) ? ` (${message})` : "" });
+    case "not-ovis": return t("{host} answered{status}, but it is not Ovis: another web server, or herdr itself, which the app cannot open. Open the address Ovis shows under Settings → PCs & devices on the PC.", { host, status: /^HTTP \d{3}$/.test(message) ? ` (${message})` : "" });
     case "refused": {
-      const said = t("{host} refused the connection: nothing listens there. Ovis has to run on the PC (herdr alone is not enough), and by default it listens only on the PC itself (127.0.0.1). Open the address Ovis shows under Settings → Devices and PCs → Add a connection on the PC.", { host });
+      const said = t("{host} refused the connection: nothing listens there. Ovis has to run on the PC (herdr alone is not enough), and by default it listens only on the PC itself (127.0.0.1). Open the address Ovis shows under Settings → PCs & devices on the PC.", { host });
       return isLoopbackHost(url.hostname) ? `${said} ${t("On a phone, localhost and 127.0.0.1 are the phone itself, not your PC.")}` : said;
     }
     case "timeout": return (homeHost(url.hostname)
       ? t("{host} did not answer within {seconds} seconds. The PC may be off, or out of this phone's reach: a home network address does not open over mobile data or another Wi-Fi, and a firewall on the PC can block the port.", { host, seconds: ANSWER_SECONDS })
       : t("Nothing came back from {host} within {seconds} seconds. The server may be down, or this phone's connection (or a VPN on it) may not reach it.", { host, seconds: ANSWER_SECONDS })) + tailscale;
-    case "unknown-host": return t("{name} was not found. Check the name, or open the address Ovis shows under Settings → Devices and PCs → Add a connection on the PC.", { name: url.hostname }) + tailscale;
+    case "unknown-host": return t("{name} was not found. Check the name, or open the address Ovis shows under Settings → PCs & devices on the PC.", { name: url.hostname }) + tailscale;
     // Android: no route to the host, or a network that cannot reach it (PCStore.failureKind)
     case "no-answer": return t("This phone has no way to {host} right now: the PC may be off, or this phone's network (mobile data, another Wi-Fi, or a VPN) does not reach it.", { host }) + tailscale;
     // a reason this page does not know, or none: the app's own words are not the person's language, so none of them
@@ -129,6 +129,18 @@ function pcPage(url: URL): string | null {
   const signIn = url.hash.startsWith("#sign-in=") && (ACCOUNT_PROVIDERS as readonly string[]).includes(url.hash.slice("#sign-in=".length));
   if (url.hash !== "" && !signIn && !url.hash.startsWith("#offer=")) return null;
   return url.origin + serverScopePath(serverId) + url.hash;
+}
+
+/** the user code of an account service's link page, as a PC's sign-in checks it (lib/account/deviceSignIn.ts) */
+const USER_CODE = /^[A-Z0-9-]{4,16}$/;
+
+/**
+ * Whether `url` is an account service's link page with a sign-in's code, `/link?code=<code>` on any origin (the
+ * service this build names, staging, or one it has none of): the QR code a PC shows while it signs in, which a
+ * phone's camera opens, never a PC. The app's own page reads it the same way (app/web/shell.js `signInCode`).
+ */
+export function signInCode(url: URL): boolean {
+  return url.pathname === "/link" && [...url.searchParams.keys()].join() === "code" && USER_CODE.test(url.searchParams.get("code") ?? "");
 }
 
 /** One way to add a PC, as a card: its icon, what it is and where it takes the person. */
@@ -310,6 +322,8 @@ export function useAddressOpen(view = "page") {
    */
   const take = (url: URL | null, options: { readonly askTailscale?: boolean; readonly other?: OtherWay } = {}): void => {
     if (url === null) { setError(t("That is not an http or https address.")); return; }
+    // known without the network: said before an offline device is told to connect
+    if (signInCode(url)) { clearOutcome(); setError(t("That QR code signs a PC in to an Ovis account, and adds no PC here. To finish that sign-in, scan it with the phone's camera app.")); return; }
     if (navigatorOffline()) {
       void confirmOffline().then((offline) => {
         if (!live.current) return;

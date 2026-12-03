@@ -639,14 +639,21 @@
 /* A marker sits outside its item, in this indent, and is drawn in the Chat font: in a monospace face
    every digit and the ". " after it take a whole cell (`1ch`), so a fixed 20px cut "1." off on the
    left (#1993). The indent is the widest marker in cells, never less than the 20px a bullet always
-   had; the list's widest number has --markdown-list-digits digits (Markdown.tsx). */
+   had; the list's widest number has --markdown-list-digits digits (Markdown.tsx). A task's box hangs
+   in the same indent, 1em and the gap after it, so a list holding tasks (.markdown-task-list,
+   Markdown.tsx) is never narrower than that (#5181). */
 .markdown-list {
   --markdown-list-digits: 1;
-  padding-left: max(var(--space-5), 2ch);
+  --markdown-task-indent: 0px;
+  padding-left: max(var(--space-5), 2ch, var(--markdown-task-indent));
 }
 
 ol.markdown-list {
-  padding-left: max(var(--space-5), calc((var(--markdown-list-digits) + 2) * 1ch));
+  padding-left: max(var(--space-5), calc((var(--markdown-list-digits) + 2) * 1ch), var(--markdown-task-indent));
+}
+
+.markdown-task-list {
+  --markdown-task-indent: calc(1em + var(--space-2));
 }
 
 .markdown-list .markdown-list {
@@ -721,6 +728,13 @@ ol.markdown-list {
   text-decoration: underline;
   text-decoration-color: var(--text-dim);
   text-underline-offset: var(--space-1);
+}
+
+/* the Home Screen app's own long press on a link selects its words; the app's sheet opens instead */
+:root[data-ios-link-menu] .markdown a[data-held] {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .markdown a:focus-visible {
@@ -1431,6 +1445,18 @@ ol.markdown-list {
 
   .chat-turn-meta { opacity: 1; pointer-events: auto; }
 
+  /* no hover to show them: a message's time and copy row wait for a tap on the message (useMetaTap
+     in ChatTurn.tsx), out of the way but still read by a screen reader and shown when focused */
+  .chat-turn:not([data-meta-open], .chat-turn-waiting) .chat-turn-meta:not(:focus-within) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    min-height: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
   .chat-user-row > .chat-turn-meta { height: var(--chip-h); }
 
   .chat-user-row .chat-copy,
@@ -1938,9 +1964,10 @@ ol.markdown-list {
   overflow: visible;
 }
 
-/* a folded output's tail, kept for the browser's find (hidden=until-found hides it by
+/* a folded output's or code block's tail, kept for the browser's find (hidden=until-found hides it by
    content-visibility, which a block takes): no room until a match unfolds it */
-.chat-tool-result-tail {
+.chat-tool-result-tail,
+.markdown-code-tail {
   display: block;
 }
 

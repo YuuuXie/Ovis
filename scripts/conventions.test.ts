@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, posix, sep } from "node:path";
 import { browserScriptFiles, demoLaunchCounts, demoLaunches, directContextCounts, directContexts } from "./direct-contexts.ts";
 import { fixedSleepCounts, fixedSleeps, markedWaitCounts, markedWaits, sleepFiles, turnWaitCounts, turnWaitFiles, turnWaits } from "./fixed-sleeps.ts";
-import { fail, files, lineOf, read, repo, stripComments } from "./source-scan.ts";
+import { fail, files, importClosure, lineOf, read, repo, stripComments } from "./source-scan.ts";
 
 const SOURCES = [...files("{src,server,shared,scripts,site,telemetry,integrations,tui}/**/*.{ts,tsx,mjs,js}"), "vite.config.ts"];
 
@@ -23,11 +23,12 @@ const specifiers = (file: string): { specifier: string; at: string }[] =>
   specifiersIn(stripComments(read(file))).map(({ specifier, line }) => ({ specifier, at: `${file}:${line}: ${specifier}` }));
 
 describe("imports", () => {
-  it("name relative modules with their extension and never use the @shared alias", () => {
+  it("name relative modules with their extension and never use the @shared alias, nor a root path in browser code", () => {
     const offenders = SOURCES.flatMap((file) => specifiers(file)
-      .filter(({ specifier }) => specifier.startsWith("@shared/") || (specifier.startsWith(".") && !/\.(?:ts|tsx|mjs|js|css|json|md|svg|png|woff2|html|txt|wasm|sh)(?:\?[\w&=-]*)?$/.test(specifier)))
+      // Vite resolves a root path such as "/shared/x.ts" in src/ and site/; the walks in this repository follow only relative ones.
+      .filter(({ specifier }) => specifier.startsWith("@shared/") || (specifier.startsWith("/") && /^(?:src|site)\//.test(file)) || (specifier.startsWith(".") && !/\.(?:ts|tsx|mjs|js|css|json|md|svg|png|woff2|html|txt|wasm|sh)(?:\?[\w&=-]*)?$/.test(specifier)))
       .map(({ at }) => at));
-    fail(offenders, "Imports carry explicit .ts/.tsx extensions and relative paths (AGENTS.md, Code conventions): write \"./x.ts\" or \"../shared/x.ts\", never \"./x\" or \"@shared/x\".");
+    fail(offenders, "Imports carry explicit .ts/.tsx extensions and relative paths (AGENTS.md, Code conventions): write \"./x.ts\" or \"../shared/x.ts\", never \"./x\", \"@shared/x\" or \"/shared/x.ts\".");
   });
 
   it("finds the specifiers and the line each is on", () => {
@@ -73,6 +74,48 @@ describe("what the browser loads", () => {
     expect(leadsTo("src/server/list.ts", "./server/row.ts")).toBe("src");
     expect(leadsTo("site/demo/transport.ts", "../../src/lib/phone.ts")).toBe("src");
     expect(leadsTo("shared/web-policy.ts", "../package.json")).toBe("package.json");
+  });
+
+  /** Each value import of shared/protocol.ts that `entries` load, directly or through other modules; type-only imports load nothing. */
+  const protocolValueLoads = (entries: string | readonly string[], source: (path: string) => string | undefined): string[] =>
+    importClosure(entries, source, (path) => path !== "shared/protocol.ts", () => true).offenders;
+
+  it("imports only types from shared/protocol.ts", () => {
+    const browserEntries = files("{src,site}/**/*.{mjs,js,ts,tsx}").filter((file) => !/\.test\./.test(file));
+    const repoSource = (path: string) => (existsSync(join(repo, path)) ? read(path) : undefined);
+    fail(protocolValueLoads(browserEntries, repoSource),
+      "Browser code imports only types from shared/protocol.ts, which reads process.env at module load: write `import type { … } from \"…/shared/protocol.ts\"`, and put runtime constants the browser also needs in another shared/ module (such as shared/web-policy.ts).");
+  });
+
+  it("tells a type-only import of shared/protocol.ts from a direct or transitive value load", () => {
+    const graph: Record<string, string> = {
+      "src/types-ok.ts": [
+        "import type { SessionSnapshot } from \"../shared/protocol.ts\";",
+        "import type * as Protocol from \"../shared/protocol.ts\";",
+        "export type { CreateTabRequest } from \"../shared/protocol.ts\";",
+        "export type * from \"../shared/protocol.ts\";",
+        "type Inline = import(\"../shared/protocol.ts\").SessionSnapshot;",
+        "type Module = typeof import(\"../shared/protocol.ts\");",
+        "export type { SessionSnapshot, Protocol, Inline, Module };",
+      ].join("\n"),
+      "src/direct-bad.ts": [
+        "import { DEFAULT_PORT } from \"../shared/protocol.ts\";",
+        "import { type SessionSnapshot } from \"../shared/protocol.ts\";",
+        "import \"../shared/protocol.ts\";",
+        "const mod = await import(`../shared/protocol.ts`);",
+        "export * from \"../shared/protocol.ts\";",
+        "export { DEFAULT_PORT } from \"../shared/protocol.ts\";",
+      ].join("\n"),
+      "src/types-of-value-ok.ts": "import type { port } from \"../shared/reexport-value.ts\";\nexport type Port = typeof port;",
+      "src/transitive-bad.ts": "import { port } from \"../shared/reexport-value.ts\";\nexport { port };",
+      "shared/reexport-value.ts": "import { DEFAULT_PORT } from \"./protocol.ts\";\nexport const port = DEFAULT_PORT;",
+    };
+    const source = (path: string) => graph[path];
+    expect(protocolValueLoads(["src/types-ok.ts", "src/types-of-value-ok.ts"], source)).toEqual([]);
+    expect(protocolValueLoads("src/direct-bad.ts", source).map((offender) => offender.split(":")[1])).toEqual(["1", "2", "3", "4", "5", "6"]);
+    expect(protocolValueLoads(["src/types-ok.ts", "src/transitive-bad.ts"], source)).toEqual([
+      "shared/reexport-value.ts:1: ./protocol.ts (shared/protocol.ts)",
+    ]);
   });
 });
 
@@ -394,6 +437,12 @@ describe("demo launches", () => {
     expect(found("const { buildDevelopmentDemoApp } = await import(\"./demo-build.ts\");\nconst browser = await chromium.launch();")).toBe(1);
   });
 
+  it("counts a second browser a script launches beside withDemoBrowser's, but not one in a unit test", () => {
+    const second = "import { withDemoBrowser } from \"./demo-browser.ts\";\nawait withDemoBrowser({ tempPrefix: \"x-\" }, async () => { const other = await chromium.launch({ args: [\"--force-device-scale-factor=2\"] }); });";
+    expect(found(second)).toBe(1);
+    expect(demoLaunches("scripts/x.test.ts", second)).toEqual([]);
+  });
+
   it("counts none in a script that builds no demo, or leaves the launch to the harness", () => {
     expect(found("const server = await createServer();\nconst browser = await chromium.launch({ headless: true });")).toBe(0);
     expect(found("import { withDemoBrowser } from \"./demo-browser.ts\";\nawait withDemoBrowser({ tempPrefix: \"x-\" }, async ({ newContext }) => { await newContext(); });")).toBe(0);
@@ -505,7 +554,6 @@ describe("the demo app's file server", () => {
     "scripts/prompt-card-timing-demo-regression.ts": "also serves paths outside /app/",
     "scripts/repo-diff-browser-qa.ts": "serves /icons/ beside the app",
     "scripts/settings-pages-demo-regression.ts": "serves two builds side by side",
-    "scripts/settings-palette-search-demo-regression.ts": "serves two builds side by side",
     "scripts/settings-rows-demo-regression.ts": "serves two builds side by side",
     "scripts/setup-dialog-demo-regression.ts": "serves /icons/ beside the app",
     "scripts/setup-row-demo-regression.ts": "serves /icons/ beside the app",
@@ -553,21 +601,6 @@ describe("demo transport", () => {
     "/api/account/forget": "a PC-local recovery act (ovis recover / the PC's screen); the demo's browser never asks for it",
     "/api/account/leave": "the PC leaving its account is a PC-local act; the app's own leave goes through the account service",
     "/api/account/pc-proof": "this PC's own proof for its listing: asked only by a signed-in window on this PC itself, which the demo never is",
-    "/api/account/list": "how this PC follows its account's signed list: read by this PC's own window and CLI for diagnosis, and no screen of the app asks for it",
-    "/api/account/list/pin": "a person at the PC names the list it pins: this PC's own window and CLI alone, and no screen of the app asks for it yet",
-    "/api/account/list/head": "a device and the PC say where the account's signed list stands: the demo's PC follows no list, and 404 is what such a PC answers",
-    "/api/account/list/page": "a device hands the PC entries of the account's signed list: the demo's PC follows no list, and 404 is what such a PC answers",
-    "/api/account/list/named": "a device that scanned a PC's QR code names its account's list in the place of its link: the demo's PC is in its account and shows no such code",
-    "/api/account/list/witness": "a device asks a PC whom it lets in before its account moves onto a signed list: the demo's account never moves",
-    "/api/account/list/name": "a device names its account's signed list to a PC that follows none: the demo's account has no list",
-    "/api/account/list/card": "a device asks a PC its list carried in for its card: the demo's PC follows no list, and refuses it as such a PC does",
-    "/api/account/list/add": "a PC in no account is added to an account that keeps a signed list: asked by `ovis add` and by Add this PC in the PC's own window, and the demo's PC is in its account",
-    "/api/account/list/add/confirm": "the person at the PC says the adding device shows the same number: asked by `ovis add` on the PC",
-    "/api/account/list/add/cancel": "the person at the PC says the numbers differ: asked by `ovis add` on the PC",
-    "/api/account/list/join": "`ovis join` with an invite's line that names the account's list: the CLI on the PC alone",
-    "/api/account/list/join/prepare": "`ovis join` with an auto invite: the CLI on the PC alone",
-    "/api/account/list/join/body": "`ovis join` with an auto invite: the CLI on the PC alone",
-    "/api/account/list/join/place": "`ovis join` with an auto invite: the CLI on the PC alone",
     "/api/runtime/move/install": "the demo reports runtime move unavailable (not_herdr), so the app never offers an install",
     "/api/runtime/move/stop": "the demo reports runtime move unavailable (not_herdr), so the app never offers a stop",
     "/api/runtime/move/stop-all": "the demo reports runtime move unavailable (not_herdr), so the app never offers a stop",
@@ -587,6 +620,7 @@ describe("demo transport", () => {
     "/api/account/relay-account": "relay pass: named by a signed-in owner's account screen, which the demo never reaches (no sign-in there)",
     "/api/account/ssh-add": "adding another PC to the account over SSH: this PC's own window, signed in, after a setup job reached that PC's own Ovis; the demo has no sign-in and no SSH",
     "/api/account/one-press": "one-press PC add: only with the release flag on and after the account service admitted the PC, which the demo never reaches (no sign-in there)",
+    "/api/account/move": "moving a PC requires its own window and an account sign-in, neither of which the demo offers",
     "/api/devices/pair/cancel": "called by the plugin's terminal `link --code` only (scripts/plugin-link.ts); no screen of the app asks for it",
     "/api/auth": "the demo is never locked (/api/health says authenticated), so neither the token form nor sign-out runs",
     "/api/bridge": "a remote PC's bridge endpoint, asked by another server, never by the browser",
@@ -606,10 +640,15 @@ describe("demo transport", () => {
     "/api/workspace/git/branches": "a repository's history, for API clients: no screen of the app asks for it yet",
     "/api/workspace/git/log": "a repository's history, for API clients: no screen of the app asks for it yet",
     "/api/workspace/git/show": "a repository's history, for API clients: no screen of the app asks for it yet",
+    "/api/agent-tools/always": "Always allow pairs exist only where agent tools run: Settings lists none for the demo",
+    "/api/fap": "FAP for a device: the chat's Stop asks it only of a PC that lists the fap-events feature, which the demo does not",
   };
   const DEMO_IGNORES: Record<string, string> = {
     "pty-ack": "the demo has no output flow control to release; its switch's default branch drops it",
     "prompt-watch": "the demo does not advertise the prompt-watch feature, and the browser never sends it; its switch's default branch drops it",
+    "browser-control": "the demo does not advertise the browser-control feature (it runs no browser of its own), so the browser never sends it; its switch's default branch drops it",
+    "browser-input": "sent only while holding a tab, which takes browser-control, which the demo never advertises; its switch's default branch drops it",
+    "fap-events": "the demo does not advertise the fap-events feature, and the browser never sends it; its switch's default branch drops it",
   };
 
   it("answers every /api route the server handles", () => {

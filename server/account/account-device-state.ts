@@ -18,6 +18,8 @@ export interface AccountRowSource {
   blocked(): string | null;
   /** No `account-devices.json` on disk: no listed row is known here, which is not proof that none was. */
   missing(): boolean;
+  /** The account of the rows on disk, which can be the previous binding during a move. */
+  account?(): string | null;
   rows(): readonly AccountRow[];
   row(id: string): AccountRow | null;
   rename(id: string, label: string): AccountRow | null;
@@ -29,6 +31,8 @@ export interface AccountRowSource {
   removeRows(ids: readonly string[], reason: Exclude<DropReason, "list">, close?: (id: string) => void): void;
   /** An eligible "It's me" answers the notice, ending the hold if one remains. */
   itsMe(id: string, sayer: Sayer): boolean;
+  allowListed?(key: string, request: string, by: string | null): boolean;
+  renewListedApproval?(key: string, request: string): void;
   /** Authenticated use of the row on this PC (P9): a proved sign-in, or a request of its session. */
   seen(id: string): void;
   /** Called only after relay proof: scopes readmission to the refused sign-in's read. */
@@ -37,15 +41,11 @@ export interface AccountRowSource {
 
 export type AccountRow = AccountJoinedRow;
 
-/**
- * A whole read's list, as S2-24's commit hands it over. `moved`: a device of a signed list that handed its place on to
- * another key of its own (`from` the key a row may hold, `to` the key it is in by now); never a snapshot's.
- */
-/** `names`: the devices' labels are the names the account's signed list gives them (list-follow.ts listCommit), which a row still named by the placeholder takes. */
-export type ListCommit = Pick<AccountSnapshot, "account" | "snapshot" | "version" | "devices" | "removed"> & { readonly moved?: readonly { readonly from: string; readonly to: string }[]; readonly names?: true };
+/** A whole read's list, as S2-24's commit hands it over. */
+export type ListCommit = Pick<AccountSnapshot, "account" | "snapshot" | "version" | "devices" | "removed">;
 
 export interface JournalEntry extends Pick<SnapshotDevice, "provider" | "two_step"> {
-  readonly kind: "admit" | "drop" | "its_me";
+  readonly kind: "admit" | "drop" | "its_me" | "allow";
   readonly key: string;
   readonly row: string;
   readonly account: string | null;
@@ -56,9 +56,10 @@ export interface JournalEntry extends Pick<SnapshotDevice, "provider" | "two_ste
   readonly by?: string;
 }
 
-export type AccessAnswer = { readonly ok: true } | { readonly refused: "join_hold"; readonly seconds: number | null } | { readonly refused: "admission" | "not_listed" | "expired" | "catching_up" };
+export type AccessAnswer = { readonly ok: true } | { readonly refused: "approval"; readonly request: string } | { readonly refused: "join_hold"; readonly seconds: number | null } | { readonly refused: "admission" | "not_listed" | "expired" | "catching_up" };
 
 export interface AccountRowPorts {
+  requiresApproval?(): boolean;
   admitListedRows(write: () => readonly string[]): string[];
   checkFreshness?(): void;
   releaseOf?(id: string): string | null;
@@ -80,8 +81,6 @@ export interface AccountRowPorts {
    * start, a republish or a sign-in.
    */
   admitted?(rows: readonly AccountRow[]): void;
-  /** The rows changed and are on disk: a row was let in, left its hold, was used or went. */
-  rowsWritten?(): void;
   now(): number;
   /**
    * Numbers one admission on this PC and returns its origin (PcAccountState.admit in pc-binding.ts, P12, P22): its

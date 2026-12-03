@@ -199,12 +199,13 @@ describe("DESIGN.md", () => {
 const ICON_VERSIONS: Record<string, { sha256: string; cacheName: string }> = {
   ram1: { sha256: "ed82342db3ec3ed2151ddd2d0d77805233e9251758e29972b4f09aa95602041e", cacheName: "herdr-web-ui-v4-ram" },
   sheep1: { sha256: "cda4de69ca5e795f995a0abfb7a52fb3036785f39448aeba002d9171c8bbb2b7", cacheName: "ovis-v4-sheep" },
+  mono1: { sha256: "23f995808728206fe4fee366d94dc2c2c6439884e37d3c543b3923ad4a66e375", cacheName: "ovis-v5-mono" },
 };
-const CURRENT_ICONS = "sheep1";
+const CURRENT_ICONS = "mono1";
 
 function iconFiles(): string[] {
   const icons = readdirSync(join(repo, "public/icons")).filter((name) => /^[^.].*\.(?:png|ico|svg|webp)$/.test(name));
-  return ["public/favicon.ico", "public/favicon.png", "public/apple-touch-icon.png", ...icons.map((name) => `public/icons/${name}`)].sort();
+  return ["public/favicon.svg", "public/favicon.ico", "public/favicon.png", "public/apple-touch-icon.png", ...icons.map((name) => `public/icons/${name}`)].sort();
 }
 
 function iconHash(): string {
@@ -292,6 +293,19 @@ describe("opening outside the app", () => {
     expect(found('<a target="_BLANK" href={url}>')).toBe(1);
     expect(found("window.open (url); window.open?.(url);")).toBe(2);
     expect(found("const blank = isBlank(window.opener);")).toBe(0);
+  });
+});
+
+describe("the browser's offline flag", () => {
+  // a Galaxy Z Flip6's WebView said navigator.onLine === false on working Wi-Fi (#4810): the flag only starts a real ask
+  const READERS = ["src/lib/useOffline.ts", "src/lib/ws.ts"];
+
+  it("is read only by src/lib/useOffline.ts, which asks the network, and src/lib/ws.ts, whose pong does", () => {
+    const offenders = scan("src/**/*.{ts,tsx}").filter((name) => !READERS.includes(name) && !/\.test\./.test(name)).flatMap((file) => {
+      const code = stripComments(read(file));
+      return [...code.matchAll(/\bnavigator\s*\??\.\s*onLine\b/g)].map((match) => `${file}:${lineOf(code, match.index)}`);
+    });
+    fail(offenders, "Read navigator.onLine through src/lib/useOffline.ts (useOffline, confirmOffline): a WebView can say offline on a working network, and only an answer to a real ask says so.");
   });
 });
 
