@@ -1,14 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { chromium, type Page } from "playwright-core";
-import { build as viteBuild } from "vite";
+import type { Page } from "playwright-core";
 import { CONTENT_SECURITY_POLICY } from "../server/static.ts";
-import { chromePath } from "./chrome-path.ts";
 import { copilotQuestion } from "../server/dialogs/copilot-question.ts";
 import { publicPrompt } from "../server/dialogs/shared.ts";
 import type { InteractivePrompt } from "../shared/protocol.ts";
+import { withViteFixtureBrowser } from "./fixture-browser-harness.ts";
 
 const question = (id: string, text: string): InteractivePrompt => ({
   id, agent: "claude", kind: "question", title: "Question", question: text, body: null,
@@ -16,51 +12,36 @@ const question = (id: string, text: string): InteractivePrompt => ({
   multi_select: false, custom_option_index: 2,
 });
 
-const root = realpathSync(mkdtempSync(join(tmpdir(), "ovis-prompt-lifetime-")));
-let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
-let server: ReturnType<typeof Bun.serve> | undefined;
 let answer: { prompt: InteractivePrompt | null } | "fail" = { prompt: null };
 // each waiter is told when the server answered that read
 let readWaiters: Array<(at: number) => void> = [];
 const nextRead = (): Promise<number> => new Promise((resolve) => { readWaiters.push(resolve); });
 let heldAnswer: { arrived: () => void; release: Promise<void>; refuse?: boolean } | null = null;
-try {
-  const repo = join(import.meta.dir, ".."), output = join(root, "dist");
-  symlinkSync(join(repo, "node_modules"), join(root, "node_modules"), "dir");
-  symlinkSync(join(repo, "scripts/prompt-card-lifetime-fixture.tsx"), join(root, "fixture.tsx"));
-  writeFileSync(join(root, "index.html"), '<html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="/fixture.tsx"></script></body></html>');
-  await viteBuild({ configFile: join(repo, "vite.config.ts"), root, publicDir: false, logLevel: "warn", build: { outDir: output, emptyOutDir: true } });
-  const turns = [{ role: "assistant", ts: new Date(Date.now() - 60_000).toISOString(), parts: [{ kind: "text", text: "Let me ask first." }] }];
-  server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
-    const url = new URL(request.url);
-    if (url.pathname === "/api/pane/prompt") {
+const turns = [{ role: "assistant", ts: new Date(Date.now() - 60_000).toISOString(), parts: [{ kind: "text", text: "Let me ask first." }] }];
+
+await withViteFixtureBrowser({
+  tempPrefix: "ovis-prompt-lifetime-",
+  fixture: "scripts/prompt-card-lifetime-fixture.tsx",
+  headers: { "content-security-policy": CONTENT_SECURITY_POLICY },
+  fetch(request, { pathname }) {
+    if (pathname === "/api/pane/prompt") {
       const response = answer === "fail" ? Response.json({ error: "unavailable" }, { status: 503 }) : Response.json({ ...answer, outcomes: [] });
       const waiters = readWaiters, at = performance.now(); readWaiters = [];
       queueMicrotask(() => { for (const wake of waiters) wake(at); });
       return response;
     }
-    if (url.pathname === "/api/pane/conversation") return Response.json({ source: request.headers.get("referer")?.includes("agent=copilot") ? "copilot-transcript" : "claude-transcript", cursor: null, turns });
-    if (url.pathname === "/api/pane/prompt/answer" && heldAnswer !== null) {
+    if (pathname === "/api/pane/conversation") return Response.json({ source: request.headers.get("referer")?.includes("agent=copilot") ? "copilot-transcript" : "claude-transcript", cursor: null, turns });
+    if (pathname === "/api/pane/prompt/answer" && heldAnswer !== null) {
       const held = heldAnswer; heldAnswer = null; held.arrived();
       return held.release.then(() => held.refuse ? Response.json({ error: { code: "prompt_changed", message: "changed" } }, { status: 409 }) : Response.json({ ok: true }));
     }
-    if (url.pathname === "/api/pane/commands") return Response.json({ commands: [] });
-    if (url.pathname.startsWith("/api/")) return Response.json({ error: "not_found" }, { status: 404 });
-    if (url.pathname === "/favicon.ico") return new Response(null, { status: 204 });
-    return new Response(Bun.file(join(output, url.pathname === "/" ? "index.html" : url.pathname.slice(1))), { headers: { "content-security-policy": CONTENT_SECURITY_POLICY } });
-  } });
-  browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-  const chrome = browser, url = `http://127.0.0.1:${server.port}`;
-  const open = async (query = ""): Promise<{ page: Page; close: () => Promise<void>; errors: string[] }> => {
-    const context = await chrome.newContext({ viewport: { width: 1280, height: 800 }, locale: "en-US" });
-    await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" })));
-    const page = await context.newPage();
-    page.setDefaultTimeout(10_000);
-    const errors: string[] = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(url + query);
-    return { page, errors, close: () => context.close() };
-  };
+    if (pathname === "/api/pane/commands") return Response.json({ commands: [] });
+    if (pathname.startsWith("/api/")) return Response.json({ error: "not_found" }, { status: 404 });
+    return null;
+  },
+}, async ({ origin, openPage }) => {
+  const open = (run: (page: Page) => Promise<void>, query = "") =>
+    openPage({ url: origin + query, width: 1280, height: 800, language: "en", timeoutMs: 10_000, checkErrors: true }, ({ page }) => run(page));
   const setChat = (page: Page, props: Record<string, unknown>) => page.evaluate((next) => (window as unknown as { setChat: (p: unknown) => void }).setChat(next), props);
   const card = (page: Page) => page.locator(".prompt-card");
   const unmount = async (page: Page): Promise<void> => { await setChat(page, { mounted: false }); await card(page).waitFor({ state: "detached" }); };
@@ -84,8 +65,7 @@ try {
     const stale = project("call-2", "Which old color?");
     const replacement = project("call-3", "Which replacement color?");
     answer = { prompt: first };
-    const { page, close, errors } = await open("?agent=copilot");
-    try {
+    await open(async (page) => {
       const posts: unknown[] = [];
       await page.route("**/api/pane/prompt/answer", async route => {
         posts.push(route.request().postDataJSON());
@@ -117,15 +97,13 @@ try {
         { pane_id: "w1:p1", prompt_id: stale.id, option_index: 1 },
         { pane_id: "w1:p1", prompt_id: replacement.id, option_index: 0 },
       ], "only explicit card actions POST; no answer replay on replacement or remount");
-      assert.deepEqual(errors, []);
       console.log("PASS Copilot Chat card: named choices only, stale answer refused; exactly 3 POSTs after remount and polling");
-    } finally { await close(); }
+    }, "?agent=copilot");
   });
 
   await scenario("another session's card", async () => {
     answer = { prompt: question("a", "SESSION-A: deploy the old branch?") };
-    const { page, close, errors } = await open();
-    try {
+    await open(async (page) => {
       await card(page).getByText("SESSION-A: deploy the old branch?").waitFor();
       await unmount(page);
       answer = "fail";
@@ -144,15 +122,13 @@ try {
       await setChat(page, { agentSession: "session-c" });
       await reread;
       assert.equal(await card(page).count(), 0, "no card from the session before after a session change while shown");
-      assert.deepEqual(errors, []);
       console.log("PASS a pane back on another session shows no card from the session before");
-    } finally { await close(); }
+    });
   });
 
   await scenario("typed offline", async () => {
     answer = { prompt: question("c", "Which branch?") };
-    const { page, close, errors } = await open();
-    try {
+    await open(async (page) => {
       await card(page).getByText("Which branch?").waitFor();
       await setChat(page, { connected: false });
       await card(page).locator(".prompt-card-custom input").fill("my offline answer");
@@ -161,15 +137,13 @@ try {
       await card(page).waitFor({ state: "detached" });
       const draft = await page.evaluate(() => (window as unknown as { composerDraft: () => string }).composerDraft());
       assert.equal(draft, "my offline answer", "the typed answer is the composer's draft");
-      assert.deepEqual(errors, []);
       console.log("PASS an answer typed offline survives as the composer's draft");
-    } finally { await close(); }
+    });
   });
 
   await scenario("typed before the Terminal lens", async () => {
     answer = { prompt: question("e", "Which remote?") };
-    const { page, close, errors } = await open();
-    try {
+    await open(async (page) => {
       await card(page).getByText("Which remote?").waitFor();
       await card(page).locator(".prompt-card-custom input").fill("upstream please");
       await unmount(page);
@@ -182,15 +156,13 @@ try {
       await read;
       await page.waitForFunction(() => (window as unknown as { composerDraft: () => string }).composerDraft() === "upstream please");
       assert.equal(await card(page).count(), 0);
-      assert.deepEqual(errors, []);
       console.log("PASS an answer typed before the Terminal lens survives as the composer's draft");
-    } finally { await close(); }
+    });
   });
 
   await scenario("answer sent while the question goes", async () => {
     answer = { prompt: question("f", "Which feature branch?") };
-    const { page, close, errors } = await open();
-    try {
+    await open(async (page) => {
       await card(page).getByText("Which feature branch?").waitFor();
       let release = (): void => {};
       const arrived = new Promise<void>((resolve) => { heldAnswer = { arrived: resolve, release: new Promise((done) => { release = done; }) }; });
@@ -205,15 +177,13 @@ try {
       await page.waitForFunction(() => !document.querySelector(".prompt-card"));
       const draft = await page.evaluate(() => (window as unknown as { composerDraft: () => string }).composerDraft());
       assert.equal(draft, "", "a sent answer does not come back as a draft");
-      assert.deepEqual(errors, []);
       console.log("PASS an answer sent while its question goes is not put back as a draft");
-    } finally { await close(); }
+    });
   });
 
   await scenario("same question in another session", async () => {
     answer = { prompt: question("g", "Which branch?") };
-    const { page, close, errors } = await open();
-    try {
+    await open(async (page) => {
       const input = card(page).locator(".prompt-card-custom input");
       await card(page).getByText("Which branch?").waitFor();
       await input.fill("session A answer");
@@ -222,15 +192,13 @@ try {
       await card(page).getByText("Which branch?").waitFor();
       assert.equal(await input.inputValue(), "", "session B's card does not get session A's text");
       await page.waitForFunction(() => (window as unknown as { composerDraft: () => string }).composerDraft() === "session A answer");
-      assert.deepEqual(errors, []);
       console.log("PASS text typed in one session goes to the draft, not to the same question in another");
-    } finally { await close(); }
+    });
   });
 
   await scenario("refused late", async () => {
     answer = { prompt: question("h", "Which tag?") };
-    const { page, close, errors } = await open();
-    try {
+    await open(async (page) => {
       const input = card(page).locator(".prompt-card-custom input");
       await card(page).getByText("Which tag?").waitFor();
       let release = (): void => {};
@@ -248,16 +216,14 @@ try {
       await page.waitForFunction(() => (window as unknown as { composerDraft: () => string }).composerDraft().includes("new answer"));
       const draft = await page.evaluate(() => (window as unknown as { composerDraft: () => string }).composerDraft());
       assert.ok(draft.includes("old answer") && draft.includes("new answer"), `both texts are kept (${JSON.stringify(draft)})`);
-      assert.deepEqual(errors, []);
       console.log("PASS a refused answer that comes back late keeps both its text and the newer one");
-    } finally { await close(); }
+    });
   });
 
   await scenario("blocked edge", async () => {
     answer = { prompt: null };
     const mounted = nextRead();
-    const { page, close, errors } = await open("?status=working");
-    try {
+    await open(async (page) => {
       await mounted;
       const first = nextRead();
       await setChat(page, { agentStatus: "blocked" });
@@ -269,13 +235,8 @@ try {
       // a blocked pane reads again on the quick cadence (BLOCKED_PROMPT_READ_MS), not the 2 s poll
       const after = Math.round(await again - edgeRead);
       assert.ok(after < 1000, `the card's read follows the blocked edge promptly (${after} ms)`);
-      assert.deepEqual(errors, []);
       console.log(`PASS the card's read comes ${after} ms after the blocked edge's`);
-    } finally { await close(); }
+    }, "?status=working");
   });
   assert.deepEqual(failed, [], "every scenario passes");
-} finally {
-  await browser?.close();
-  server?.stop();
-  rmSync(root, { recursive: true, force: true });
-}
+});
