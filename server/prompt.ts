@@ -33,7 +33,7 @@ import { opencodeSessionId } from "./opencode.ts";
 import { agentPickerWaits, registry, SCREEN_READ_AGENTS } from "./dialogs/registry.ts";
 import { ANSI_RE, type AnswerStep, KEY, type OmoAsk, type ParsedPrompt, type PromptDraft, cleanLine, findLastIndex, finishPrompt, isDivider, keySteps, navigationKeys, own, parsedByPublicPrompt, publicPrompt } from "./dialogs/shared.ts";
 import { executeInteractionPlan } from "./dialogs/interaction-plan.ts";
-import { copilotQuestion } from "./dialogs/copilot-question.ts";
+import { copilotQuestion, copilotQuestionCommand } from "./dialogs/copilot-question.ts";
 import { liveScreen, parsePrompt, promptTailIsActive } from "./dialogs/live.ts";
 import { LETTA_SEARCH_MAX, lettaPick, lettaSearchShown } from "./dialogs/letta.ts";
 import { agyCustomEditorMatches, agySameQuestion, parseAgyQuestion } from "./dialogs/agy.ts";
@@ -1320,7 +1320,7 @@ async function readKnownPrompt(
     if (agent === "copilot") {
       if (!copilotCall) return null;
       const card = copilotQuestion(drawn, copilotCall.id);
-      return card && JSON.stringify([card.question, card.options.map(o => o.label)]) === copilotCall.command
+      return card && copilotQuestionCommand(card) === copilotCall.command
         ? publicPrompt({ ...card, copilotAsk: copilotCall }) : null;
     }
     if (piNativeAgain) {
@@ -2570,7 +2570,7 @@ async function answerPrompt(request: Pick<Request, "signal">, body: PromptAnswer
               const frame = current && !signal.aborted ? await untilAborted(liveScreen(body.pane_id), signal) : undefined;
               const final = frame === undefined ? null : copilotQuestion(frame, call.id);
               confirmationRefused = !expected || !final || final.id !== expected.id || final.selectedIndex !== expected.selectedIndex
-                || JSON.stringify([final.question, final.options.map(o => o.label)]) !== call.command || signal.aborted;
+                || copilotQuestionCommand(final) !== call.command || signal.aborted;
               return !confirmationRefused;
             } : undefined;
             try {

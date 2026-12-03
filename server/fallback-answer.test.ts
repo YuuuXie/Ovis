@@ -76,7 +76,7 @@ test.each([false, true])("answers a Copilot option only while the same ask_user 
   try {
     await withPane("copilot", "blocked", screen, async pane => {
       const prompt = (await card())!;
-      expect(labels(prompt)).toEqual(["red", "blue"]);
+      expect(labels(prompt)).toEqual(["red", "blue", "Cancel"]);
       pane.onRead = () => {
         if (pane.sent.includes("down")) {
           pane.screen = screen.replace(" ❯ red", "   red").replace("   blue", " ❯ blue");
@@ -85,6 +85,19 @@ test.each([false, true])("answers a Copilot option only while the same ask_user 
       };
       expect((await answer(prompt.id, { option_index: 1 })).status).toBe(replaced ? 409 : 200);
       expect(pane.sent).toEqual(replaced ? ["down"] : ["down", "enter"]);
+    });
+  } finally { calls.mockRestore(); }
+});
+
+test("cancels a Copilot question from its card with the panel's own Esc", async () => {
+  const screen = recorded("copilot-1.0.109-ask-32s");
+  const calls = spyOn(recordCards, "recordRequest").mockImplementation(async (_pane, source) =>
+    source === "copilot-question" ? { id: "session\0ask", command: JSON.stringify(["Which color?", ["red", "blue"]]), unchanged: () => true, stillForeground: async () => true, foregroundUnchanged: () => true } : null);
+  try {
+    await withPane("copilot", "blocked", screen, async pane => {
+      const prompt = (await card())!;
+      expect((await answer(prompt.id, { option_index: 2 })).status).toBe(200);
+      expect(pane.sent).toEqual(["esc"]);
     });
   } finally { calls.mockRestore(); }
 });
@@ -156,10 +169,10 @@ test.each(["", "Type your answer...", "half finished"])("leaves Copilot Other to
         } });
     try {
       const prompt = (await card())!;
-      expect(labels(prompt)).toEqual(["red", "blue"]);
+      expect(labels(prompt)).toEqual(["red", "blue", "Cancel"]);
       expect(prompt.custom_option_index).toBeNull();
       expect((await answer(prompt.id, { custom_text: "violet" })).status).toBe(400);
-      expect((await answer(prompt.id, { option_index: 2 })).status).toBe(400);
+      expect((await answer(prompt.id, { option_index: 3 })).status).toBe(400);
       expect(confirmations).toBe(0);
       expect((await answer(prompt.id, { option_index: 0 })).status).toBe(409);
       expect(confirmations).toBe(1);

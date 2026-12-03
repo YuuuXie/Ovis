@@ -1,4 +1,4 @@
-import { ANSI_RE, SOLID_RULE_RE, finishPrompt, type DialogReader, type ParsedPrompt } from "./shared.ts";
+import { ANSI_RE, SOLID_RULE_RE, finishPrompt, own, type DialogReader, type ParsedPrompt } from "./shared.ts";
 
 const hint = "↑/↓ select · enter accept · ctrl+d decline · esc cancel";
 const other = "Other (type your answer)";
@@ -36,9 +36,15 @@ export function copilotQuestion(screen: string, call: string): ParsedPrompt | nu
   if (labels.includes(editing) || selectedIndex >= choices.length) return null;
   return finishPrompt("copilot", {
     kind: "question", title: panel[2]!.trim().slice(0, -1), question: panel[0]!.trim(), body: null,
-    options: choices.map(label => ({ label, description: null })), multi_select: false, custom_option_index: null,
+    // Cancel is the panel's own Esc, as the card for an unknown screen offered it
+    options: [...choices.map(label => ({ label, description: null })), { label: own("Cancel"), description: null }], multi_select: false, custom_option_index: null,
   }, {
-    responder: "copilot-question", menuLabels: choices, selectedIndex,
-    checkedOptionIndices: [], customMenuIndex: null, rejectWithEscapeIndex: null,
+    responder: "copilot-question", menuLabels: [...choices, "Cancel"], selectedIndex,
+    checkedOptionIndices: [], customMenuIndex: null, rejectWithEscapeIndex: choices.length,
   }, { call });
+}
+
+/** The question and its named choices, Cancel left out: what the transcript's pending call names. */
+export function copilotQuestionCommand(card: ParsedPrompt): string {
+  return JSON.stringify([card.question, card.options.slice(0, card.rejectWithEscapeIndex ?? undefined).map(option => option.label)]);
 }

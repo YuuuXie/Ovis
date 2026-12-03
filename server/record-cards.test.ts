@@ -52,6 +52,18 @@ test("a Copilot question follows its foreground binding and file generation, not
   } finally { lookup.mockRestore(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("a Copilot question gives no card on a binding that cannot say its generation still stands: no answer could go", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ovis-copilot-ask-"));
+  const path = join(dir, "events.jsonl");
+  writeFileSync(path, JSON.stringify({ type: "tool.execution_start", data: { toolCallId: "pick", toolName: "ask_user",
+    arguments: { message: "Pick", requestedSchema: { properties: { color: { type: "string", enum: ["red", "blue"] } } } } } }) + "\n");
+  const lookup = spyOn(conversation, "paneTranscript").mockImplementation(async () =>
+    ({ source: "copilot-transcript", path, binding: "hook", peerClaims: new Set<string>() }));
+  try {
+    expect(await recordRequest("pane", "copilot-question")).toBeNull();
+  } finally { lookup.mockRestore(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 interface Turn { turn: string; decision: "allow" | "deny"; record: unknown; after: unknown }
 
 /** A record read `reads` in turn, its last one again once they run out. */
